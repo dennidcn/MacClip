@@ -2,6 +2,8 @@ import Foundation
 import AppKit
 import Carbon
 import ApplicationServices
+import ImageIO
+import UniformTypeIdentifiers
 
 public enum PasteOutcome: Equatable, Sendable {
     case pasted
@@ -11,6 +13,43 @@ public enum PasteOutcome: Equatable, Sendable {
     case itemUnavailable
 }
 
+/// Provides `.tiff` on demand only when a receiving app explicitly requests it, avoiding decoding and
+/// transferring tens of megabytes of uncompressed TIFF on every PNG image paste.
+private final class LazyImageTIFFProvider: NSObject, NSPasteboardItemDataProvider {
+    private let pngData: Data
+    private let onFinished: () -> Void
+
+    init(pngData: Data, onFinished: @escaping () -> Void) {
+        self.pngData = pngData
+        self.onFinished = onFinished
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        guard type == .tiff else { return }
+        if let tiffData = Self.convertPNGToTIFF(pngData) {
+            item.setData(tiffData, forType: .tiff)
+        }
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        onFinished()
+    }
+
+    private static func convertPNGToTIFF(_ pngData: Data) -> Data? {
+        if let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            let out = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.tiff.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                if CGImageDestinationFinalize(dest) {
+                    return out as Data
+                }
+            }
+        }
+        return NSImage(data: pngData)?.tiffRepresentation
+    }
+}
+
 @MainActor
 public final class PasteService {
     private let pasteboard: NSPasteboard
@@ -18,9 +57,20 @@ public final class PasteService {
     private let monitor: ClipboardMonitor
     private let settings: AppSettings
 
+    /// Retains the active lazy image provider while our image remains on the pasteboard.
+    private var activeImageProvider: LazyImageTIFFProvider?
+    private var activeImageProviderID: UInt64 = 0
+
+    /// State for cancelling any in-flight auto-paste if the popup reopens or another paste starts.
+    private var pasteAttemptID: UInt64 = 0
+    private var activationObserver: NSObjectProtocol?
+    private var activationTimeoutWork: DispatchWorkItem?
+    private var activationFallbackWork: DispatchWorkItem?
+    private var settleWork: DispatchWorkItem?
+
     /// How long to wait for the target app to become frontmost before giving up on auto-paste.
     private static let activationTimeout: TimeInterval = 0.6
-    private static let activationPollInterval: TimeInterval = 0.03
+    private static let activationFallbackDelay: TimeInterval = 0.04
     /// Extra settle time after the target is frontmost, so its key window can take keyboard focus.
     private static let focusSettleDelay: TimeInterval = 0.05
 
@@ -53,6 +103,21 @@ public final class PasteService {
         }
     }
 
+    /// Cancels any pending auto-paste sequence (activation wait or delayed ⌘V keystroke).
+    public func cancelPendingPaste() {
+        pasteAttemptID &+= 1
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
+        activationTimeoutWork?.cancel()
+        activationTimeoutWork = nil
+        activationFallbackWork?.cancel()
+        activationFallbackWork = nil
+        settleWork?.cancel()
+        settleWork = nil
+    }
+
     /// Writes `item` to the general pasteboard, marks our monitor to ignore the write,
     /// and optionally reactivates `targetApp` and synthesizes logical Command+V once it is frontmost.
     @discardableResult
@@ -63,6 +128,8 @@ public final class PasteService {
         copyOnly: Bool = false,
         onBeforePaste: (() -> Void)? = nil
     ) -> PasteOutcome {
+        cancelPendingPaste()
+
         guard writeItemToPasteboard(item, asPlainText: forcePlainText || settings.plainTextByDefault) else {
             return .itemUnavailable
         }
@@ -92,26 +159,83 @@ public final class PasteService {
             return .copiedNeedsAccessibility
         }
 
-        Self.pasteWhenFrontmost(
-            pid: validTarget.processIdentifier,
-            deadline: Date().addingTimeInterval(Self.activationTimeout)
-        )
+        schedulePasteWhenFrontmost(pid: validTarget.processIdentifier)
         return .pasted
     }
 
-    /// Posts ⌘V only after `pid` is confirmed frontmost; if it never becomes frontmost, the item simply
-    /// stays on the clipboard rather than being pasted into whichever app happens to be in front.
-    private static func pasteWhenFrontmost(pid: pid_t, deadline: Date) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + activationPollInterval) {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-                DispatchQueue.main.asyncAfter(deadline: .now() + focusSettleDelay) {
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                    synthesizeCommandV()
+    /// Posts ⌘V only after `pid` is confirmed frontmost, using NSWorkspace activation notifications
+    /// rather than continuous polling so latency is minimal and stale attempts are cleanly cancelled.
+    private func schedulePasteWhenFrontmost(pid: pid_t) {
+        let attemptID = pasteAttemptID
+
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
+            return
+        }
+
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let activatedPID = activatedApp?.processIdentifier
+            MainActor.assumeIsolated {
+                guard let self, self.pasteAttemptID == attemptID else { return }
+                if activatedPID == pid || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    self.clearActivationWaiters()
+                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
                 }
-            } else if Date() < deadline {
-                pasteWhenFrontmost(pid: pid, deadline: deadline)
             }
         }
+
+        // Safety fallback in case the target app finished activating just before our observer was added.
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pasteAttemptID == attemptID else { return }
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    self.clearActivationWaiters()
+                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
+                }
+            }
+        }
+        activationFallbackWork = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.activationFallbackDelay, execute: fallback)
+
+        // Monotonic timeout: if the target app never activates, leave the item copied on the clipboard.
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pasteAttemptID == attemptID else { return }
+                self.cancelPendingPaste()
+            }
+        }
+        activationTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.activationTimeout, execute: timeout)
+    }
+
+    private func clearActivationWaiters() {
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
+        activationTimeoutWork?.cancel()
+        activationTimeoutWork = nil
+        activationFallbackWork?.cancel()
+        activationFallbackWork = nil
+    }
+
+    private func scheduleSettleAndPaste(pid: pid_t, attemptID: UInt64) {
+        settleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pasteAttemptID == attemptID else { return }
+                self.settleWork = nil
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                Self.synthesizeCommandV()
+            }
+        }
+        settleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.focusSettleDelay, execute: work)
     }
 
     /// Writes the item to the pasteboard. Returns false (leaving the pasteboard untouched) when the
@@ -121,37 +245,41 @@ public final class PasteService {
         switch item.kind {
         case .text:
             let text = item.text ?? ""
-            pasteboard.clearContents()
+            let pbItem = NSPasteboardItem()
             if !asPlainText, let rtfData = item.rtfData {
-                pasteboard.declareTypes([.rtf, .string], owner: nil)
-                pasteboard.setData(rtfData, forType: .rtf)
-                pasteboard.setString(text, forType: .string)
-            } else {
-                pasteboard.setString(text, forType: .string)
+                pbItem.setData(rtfData, forType: .rtf)
             }
+            pbItem.setString(text, forType: .string)
+            activeImageProvider = nil
+            pasteboard.clearContents()
+            pasteboard.writeObjects([pbItem])
 
         case .image:
             guard let url = store.imageURL(for: item),
                   let pngData = try? Data(contentsOf: url) else {
                 return false
             }
-            var types: [NSPasteboard.PasteboardType] = [.png]
-            let tiffData = NSImage(data: pngData)?.tiffRepresentation
-            if tiffData != nil {
-                types.append(.tiff)
+            let pbItem = NSPasteboardItem()
+            pbItem.setData(pngData, forType: .png)
+            activeImageProviderID &+= 1
+            let providerID = activeImageProviderID
+            let provider = LazyImageTIFFProvider(pngData: pngData) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeImageProviderID == providerID else { return }
+                    self.activeImageProvider = nil
+                }
             }
+            pbItem.setDataProvider(provider, forTypes: [.tiff])
+            activeImageProvider = provider
             pasteboard.clearContents()
-            pasteboard.declareTypes(types, owner: nil)
-            pasteboard.setData(pngData, forType: .png)
-            if let tiffData {
-                pasteboard.setData(tiffData, forType: .tiff)
-            }
+            pasteboard.writeObjects([pbItem])
 
         case .files:
             let urls = (item.filePaths ?? [])
                 .filter { FileManager.default.fileExists(atPath: $0) }
                 .map { URL(fileURLWithPath: $0) as NSURL }
             guard !urls.isEmpty else { return false }
+            activeImageProvider = nil
             pasteboard.clearContents()
             pasteboard.writeObjects(urls)
         }
@@ -160,11 +288,10 @@ public final class PasteService {
         return true
     }
 
-    /// Posts a logical Command + V keystroke directly at the session event tap.
-    /// Note: CGEvent flags use logical macOS modifiers, so `.maskCommand` triggers Paste in apps
-    /// regardless of whether Control and Command are physically swapped in System Settings.
+    /// Posts a logical Command + V keystroke directly at the session event tap using `.privateState`
+    /// so physically held modifiers (e.g. Shift from ⇧↵ or Control from ⌃V) cannot bleed into ⌘V.
     private static func synthesizeCommandV() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         let vKeyCode = CGKeyCode(kVK_ANSI_V)
 
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),

@@ -3,13 +3,64 @@ import SwiftUI
 import Carbon
 import Combine
 
+public struct RowRGBColor: Equatable, Sendable {
+    public let r: Double
+    public let g: Double
+    public let b: Double
+}
+
+/// Precomputed per-row presentation fields so SwiftUI row rendering stays O(1) during hover,
+/// scrolling, and keyboard navigation — even for multi-megabyte text clips.
+public struct RowDisplayMetrics: Equatable, Sendable {
+    public let previewText: String
+    public let isURL: Bool
+    public let hexColor: RowRGBColor?
+    public let characterCount: Int
+    public let lineCount: Int
+    public let abbreviatedFirstPath: String?
+
+    init(item: ClipboardItem) {
+        self.previewText = item.previewText
+        if item.kind == .text {
+            if let rgb = item.detectedHexColor {
+                self.hexColor = RowRGBColor(r: rgb.r, g: rgb.g, b: rgb.b)
+                self.isURL = false
+            } else {
+                self.hexColor = nil
+                self.isURL = item.isURL
+            }
+            self.characterCount = item.characterCount
+            self.lineCount = item.lineCount
+            self.abbreviatedFirstPath = nil
+        } else if item.kind == .files {
+            self.hexColor = nil
+            self.isURL = false
+            self.characterCount = 0
+            self.lineCount = 0
+            self.abbreviatedFirstPath = item.filePaths?.first.map { ($0 as NSString).abbreviatingWithTildeInPath }
+        } else {
+            self.hexColor = nil
+            self.isURL = false
+            self.characterCount = 0
+            self.lineCount = 0
+            self.abbreviatedFirstPath = nil
+        }
+    }
+}
+
 @MainActor
 public final class ClipboardPopupViewModel: ObservableObject {
     @Published public var searchText: String = "" {
-        didSet { clampSelection() }
+        didSet {
+            guard !isBatchUpdating, oldValue != searchText else { return }
+            recomputeVisibleItems(from: latestItems)
+        }
     }
     @Published public var selectedFilter: ClipboardFilter = .all {
-        didSet { clampSelection() }
+        didSet {
+            guard !isBatchUpdating, oldValue != selectedFilter else { return }
+            recomputeVisibleItems(from: latestItems)
+        }
     }
     @Published public var selectedIndex: Int = 0
     @Published public var hoveredID: UUID?
@@ -18,6 +69,16 @@ public final class ClipboardPopupViewModel: ObservableObject {
     /// Bumped on every open so the view can re-focus the search field (onAppear only fires once
     /// because the panel is reused).
     @Published public var focusRequest = 0
+    /// Cached filtered items recomputed only when store items, filter, or search text change.
+    @Published public private(set) var visibleItems: [ClipboardItem] = []
+    @Published public private(set) var totalItemCount: Int = 0
+    @Published public private(set) var pinnedCount: Int = 0
+    @Published public private(set) var unpinnedCount: Int = 0
+    /// Snapshot timestamp captured when opening/updating the popup so rows don't call `Date()` per row.
+    @Published public private(set) var referenceDate: Date = Date()
+    /// Bumped whenever an off-main-thread thumbnail decode finishes so image rows refresh cleanly.
+    @Published public private(set) var thumbnailRevision: Int = 0
+    public var isPanelVisible = false
 
     /// Whether the latest selection change came from the keyboard. Only keyboard moves scroll the list;
     /// scrolling on hover would move a different row under the cursor and cause a feedback loop.
@@ -31,58 +92,149 @@ public final class ClipboardPopupViewModel: ObservableObject {
     }
 
     public let store: ClipboardStore
+    private var latestItems: [ClipboardItem] = []
+    private var isBatchUpdating = false
     private var cancellables = Set<AnyCancellable>()
+
+    private struct MetricsCacheKey: Hashable {
+        let id: UUID
+        let contentHash: String
+    }
+    private var metricsCache: [MetricsCacheKey: RowDisplayMetrics] = [:]
+    private var failedThumbnails = Set<String>()
+    private var requestedThumbnails = Set<String>()
 
     public init(store: ClipboardStore) {
         self.store = store
+        // Seed initial state synchronously from the store before subscribing.
+        handleItemsUpdated(store.items)
+        // Consume the new array delivered by `$items` directly; `@Published` emits during `willSet`,
+        // so reading `store.items` inside `.sink` would observe the stale pre-mutation array.
         store.$items
-            .sink { [weak self] _ in
-                self?.clampSelection()
+            .dropFirst()
+            .sink { [weak self] newItems in
+                self?.handleItemsUpdated(newItems)
             }
             .store(in: &cancellables)
     }
 
-    public var visibleItems: [ClipboardItem] {
-        store.filteredItems(filter: selectedFilter, query: searchText)
+    public var selectedItem: ClipboardItem? {
+        guard visibleItems.indices.contains(selectedIndex) else { return nil }
+        return visibleItems[selectedIndex]
     }
 
-    public var selectedItem: ClipboardItem? {
-        let list = visibleItems
-        guard list.indices.contains(selectedIndex) else { return nil }
-        return list[selectedIndex]
+    public func displayMetrics(for item: ClipboardItem) -> RowDisplayMetrics {
+        let key = MetricsCacheKey(id: item.id, contentHash: item.contentHash)
+        if let cached = metricsCache[key] {
+            return cached
+        }
+        let computed = RowDisplayMetrics(item: item)
+        metricsCache[key] = computed
+        return computed
+    }
+
+    public func cachedThumbnail(for item: ClipboardItem) -> NSImage? {
+        store.cachedImage(for: item)
+    }
+
+    public func isThumbnailUnavailable(for item: ClipboardItem) -> Bool {
+        guard let fileName = item.imageFileName else { return true }
+        return failedThumbnails.contains(fileName)
+    }
+
+    public func requestThumbnailIfNeeded(for item: ClipboardItem) {
+        guard item.kind == .image, let fileName = item.imageFileName else { return }
+        if store.cachedImage(for: item) != nil || failedThumbnails.contains(fileName) {
+            return
+        }
+        guard requestedThumbnails.insert(fileName).inserted else { return }
+        store.loadThumbnail(for: item) { [weak self] image in
+            guard let self else { return }
+            self.requestedThumbnails.remove(fileName)
+            if image == nil {
+                self.failedThumbnails.insert(fileName)
+            }
+            self.thumbnailRevision &+= 1
+        }
     }
 
     public func resetForOpen() {
+        isBatchUpdating = true
         searchText = ""
         selectedFilter = .all
         selectedIndex = 0
+        hoveredID = nil
         statusBanner = nil
+        referenceDate = Date()
         accessibilityTrusted = PasteService.isAccessibilityTrusted()
         focusRequest += 1
+        isBatchUpdating = false
+        recomputeVisibleItems(from: latestItems)
     }
 
     public func refreshAccessibilityStatus() {
         accessibilityTrusted = PasteService.isAccessibilityTrusted()
     }
 
+    public func setHover(hovering: Bool, itemID: UUID, index: Int) {
+        let nextHovered: UUID? = hovering ? itemID : (hoveredID == itemID ? nil : hoveredID)
+        if hoveredID != nextHovered {
+            hoveredID = nextHovered
+        }
+        if hovering && selectedIndex != index && hoverSelectionAllowed {
+            selectionFromKeyboard = false
+            selectedIndex = index
+        }
+    }
+
     public func moveSelection(delta: Int) {
         let count = visibleItems.count
         guard count > 0 else {
-            selectedIndex = 0
+            if selectedIndex != 0 { selectedIndex = 0 }
             return
         }
         selectionFromKeyboard = true
         lastKeyboardMove = Date()
-        selectedIndex = max(0, min(count - 1, selectedIndex + delta))
+        let next = max(0, min(count - 1, selectedIndex + delta))
+        if selectedIndex != next {
+            selectedIndex = next
+        }
     }
 
     public func clampSelection() {
         let count = visibleItems.count
         if count == 0 {
-            selectedIndex = 0
+            if selectedIndex != 0 { selectedIndex = 0 }
         } else if selectedIndex >= count {
             selectedIndex = count - 1
         }
+    }
+
+    private func handleItemsUpdated(_ newItems: [ClipboardItem]) {
+        latestItems = newItems
+        var pinned = 0
+        var activeKeys = Set<MetricsCacheKey>()
+        activeKeys.reserveCapacity(newItems.count)
+        for item in newItems {
+            if item.isPinned { pinned += 1 }
+            activeKeys.insert(MetricsCacheKey(id: item.id, contentHash: item.contentHash))
+        }
+        totalItemCount = newItems.count
+        pinnedCount = pinned
+        unpinnedCount = newItems.count - pinned
+        if !metricsCache.isEmpty {
+            metricsCache = metricsCache.filter { activeKeys.contains($0.key) }
+        }
+        if !failedThumbnails.isEmpty {
+            let activeImages = Set(newItems.compactMap(\.imageFileName))
+            failedThumbnails.formIntersection(activeImages)
+        }
+        recomputeVisibleItems(from: newItems)
+    }
+
+    private func recomputeVisibleItems(from source: [ClipboardItem]) {
+        visibleItems = ClipboardStore.filterItems(source, filter: selectedFilter, query: searchText)
+        clampSelection()
     }
 }
 
@@ -103,8 +255,16 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     private var previousApp: NSRunningApplication?
     private var localKeyMonitor: Any?
     private var isPositioningProgrammatically = false
+    private var pendingOriginSave: DispatchWorkItem?
+    private var pendingOriginValue: CGPoint?
 
     private let panelSize = NSSize(width: 392, height: 520)
+
+    private static let numberKeys: [Int: Int] = [
+        kVK_ANSI_1: 0, kVK_ANSI_2: 1, kVK_ANSI_3: 2,
+        kVK_ANSI_4: 3, kVK_ANSI_5: 4, kVK_ANSI_6: 5,
+        kVK_ANSI_7: 6, kVK_ANSI_8: 7, kVK_ANSI_9: 8
+    ]
 
     public init(
         store: ClipboardStore,
@@ -133,6 +293,8 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
+        pasteService.cancelPendingPaste()
+
         // Only remember a target when another app is in front. If our own Settings window is in front,
         // there's no app to paste into, and a remembered app from an earlier session would be stale.
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -143,6 +305,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         }
 
         store.pruneExpired()
+        viewModel.isPanelVisible = true
         viewModel.resetForOpen()
         ensurePanel()
 
@@ -155,6 +318,8 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     }
 
     public func hide(restoreFocus: Bool) {
+        flushPendingOriginSave()
+        viewModel.isPanelVisible = false
         removeKeyMonitor()
         panel?.orderOut(nil)
         if restoreFocus, let previousApp, !previousApp.isTerminated,
@@ -173,6 +338,8 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
             forcePlainText: forcePlainText,
             copyOnly: copyOnly,
             onBeforePaste: { [weak self] in
+                self?.flushPendingOriginSave()
+                self?.viewModel.isPanelVisible = false
                 self?.removeKeyMonitor()
                 self?.panel?.orderOut(nil)
             }
@@ -359,12 +526,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
 
         // Quick-paste Cmd + 1 ... Cmd + 9
         if flags == .command || flags == [.command, .shift] {
-            let numberKeys: [Int: Int] = [
-                kVK_ANSI_1: 0, kVK_ANSI_2: 1, kVK_ANSI_3: 2,
-                kVK_ANSI_4: 3, kVK_ANSI_5: 4, kVK_ANSI_6: 5,
-                kVK_ANSI_7: 6, kVK_ANSI_8: 7, kVK_ANSI_9: 8
-            ]
-            if let idx = numberKeys[keyCode] {
+            if let idx = Self.numberKeys[keyCode] {
                 let items = viewModel.visibleItems
                 if items.indices.contains(idx) {
                     pasteItem(items[idx], forcePlainText: flags.contains(.shift), copyOnly: false)
@@ -378,7 +540,25 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
 
     public func windowDidMove(_ notification: Notification) {
         guard !isPositioningProgrammatically, let panel, panel.isVisible else { return }
-        settings.savedPopupOrigin = panel.frame.origin
+        // Debounce UserDefaults writes while dragging so moving the popup doesn't spam cfprefsd 120x/sec.
+        pendingOriginValue = panel.frame.origin
+        pendingOriginSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPendingOriginSave()
+            }
+        }
+        pendingOriginSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func flushPendingOriginSave() {
+        pendingOriginSave?.cancel()
+        pendingOriginSave = nil
+        if let origin = pendingOriginValue {
+            pendingOriginValue = nil
+            settings.savedPopupOrigin = origin
+        }
     }
 
     public func windowDidResignKey(_ notification: Notification) {

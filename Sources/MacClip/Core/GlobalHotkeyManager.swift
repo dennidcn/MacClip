@@ -40,7 +40,7 @@ public final class GlobalHotkeyManager {
                     nil,
                     &incomingID
                 )
-                if status == noErr && incomingID.id == 1 {
+                if status == noErr && incomingID.signature == OSType(0x4D434C50) && incomingID.id == 1 {
                     let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
                     Task { @MainActor in
                         mgr.handler?()
@@ -83,6 +83,7 @@ public final class GlobalHotkeyManager {
             RemoveEventHandler(handlerRef)
             eventHandlerRef = nil
         }
+        handler = nil
     }
 }
 

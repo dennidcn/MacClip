@@ -45,6 +45,61 @@ private struct WindowDragArea: NSViewRepresentable {
     }
 }
 
+/// Displays a cached thumbnail immediately when available, or requests off-main-thread decoding
+/// on a cache miss so scrolling through large screenshots stays smooth.
+private struct AsyncThumbnailView: View {
+    let image: NSImage?
+    let loadFailed: Bool
+    let imageWidth: Int?
+    let imageHeight: Int?
+    let onRequestLoad: () -> Void
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 260, maxHeight: 108)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+            } else if loadFailed {
+                Label("Image unavailable", systemImage: "photo")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            } else {
+                placeholder
+                    .onAppear(perform: onRequestLoad)
+            }
+        }
+    }
+
+    private var placeholder: some View {
+        let size = placeholderSize
+        return RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(Color.primary.opacity(0.06))
+            .frame(width: size.width, height: size.height)
+            .overlay(
+                Image(systemName: "photo")
+                    .font(.system(size: 16, weight: .light))
+                    .foregroundStyle(.secondary.opacity(0.5))
+            )
+    }
+
+    private var placeholderSize: CGSize {
+        guard let w = imageWidth, let h = imageHeight, w > 0, h > 0 else {
+            return CGSize(width: 140, height: 84)
+        }
+        let maxW: CGFloat = 260
+        let maxH: CGFloat = 108
+        let scale = min(maxW / CGFloat(w), maxH / CGFloat(h), 1.0)
+        return CGSize(width: max(48, CGFloat(w) * scale), height: max(36, CGFloat(h) * scale))
+    }
+}
+
 public struct ClipboardPopupView: View {
     @ObservedObject public var viewModel: ClipboardPopupViewModel
     @ObservedObject public var settings: AppSettings
@@ -86,15 +141,10 @@ public struct ClipboardPopupView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                searchFocused = true
-            }
-        }
-        .onChange(of: viewModel.focusRequest) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                searchFocused = true
-            }
+        .task(id: viewModel.focusRequest) {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, viewModel.isPanelVisible else { return }
+            searchFocused = true
         }
     }
 
@@ -120,7 +170,7 @@ public struct ClipboardPopupView: View {
                     Text("Clipboard")
                         .font(.system(size: 15, weight: .semibold))
 
-                    Text("\(viewModel.store.items.count)")
+                    Text("\(viewModel.totalItemCount)")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -132,7 +182,7 @@ public struct ClipboardPopupView: View {
                 .contentShape(Rectangle())
                 .overlay(WindowDragArea())
 
-                if viewModel.store.unpinnedCount > 0 {
+                if viewModel.unpinnedCount > 0 {
                     Button {
                         viewModel.store.clearUnpinned()
                     } label: {
@@ -220,8 +270,8 @@ public struct ClipboardPopupView: View {
                         }
                         Text(filter.rawValue)
                             .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        if filter == .pinned && viewModel.store.pinnedCount > 0 {
-                            Text("\(viewModel.store.pinnedCount)")
+                        if filter == .pinned && viewModel.pinnedCount > 0 {
+                            Text("\(viewModel.pinnedCount)")
                                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                                 .opacity(0.75)
                         }
@@ -295,6 +345,7 @@ public struct ClipboardPopupView: View {
 
     private var contentList: some View {
         let items = viewModel.visibleItems
+        let now = viewModel.referenceDate
         return Group {
             if items.isEmpty {
                 VStack(spacing: 10) {
@@ -320,10 +371,14 @@ public struct ClipboardPopupView: View {
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                                 ClipboardCardRow(
                                     item: item,
+                                    metrics: viewModel.displayMetrics(for: item),
+                                    referenceDate: now,
                                     index: index,
                                     isSelected: index == viewModel.selectedIndex,
                                     isHovered: viewModel.hoveredID == item.id,
-                                    image: item.kind == .image ? viewModel.store.image(for: item) : nil,
+                                    thumbnail: item.kind == .image ? viewModel.cachedThumbnail(for: item) : nil,
+                                    thumbnailUnavailable: item.kind == .image ? viewModel.isThumbnailUnavailable(for: item) : false,
+                                    onRequestThumbnail: { viewModel.requestThumbnailIfNeeded(for: item) },
                                     onPaste: { onSelectItem(item, false, false) },
                                     onPastePlainText: { onSelectItem(item, true, false) },
                                     onCopyOnly: { onSelectItem(item, false, true) },
@@ -332,11 +387,7 @@ public struct ClipboardPopupView: View {
                                 )
                                 .id(item.id)
                                 .onHover { hovering in
-                                    viewModel.hoveredID = hovering ? item.id : (viewModel.hoveredID == item.id ? nil : viewModel.hoveredID)
-                                    if hovering && viewModel.selectedIndex != index && viewModel.hoverSelectionAllowed {
-                                        viewModel.selectionFromKeyboard = false
-                                        viewModel.selectedIndex = index
-                                    }
+                                    viewModel.setHover(hovering: hovering, itemID: item.id, index: index)
                                 }
                             }
                         }
@@ -408,10 +459,14 @@ public struct ClipboardPopupView: View {
 
 private struct ClipboardCardRow: View {
     let item: ClipboardItem
+    let metrics: RowDisplayMetrics
+    let referenceDate: Date
     let index: Int
     let isSelected: Bool
     let isHovered: Bool
-    let image: NSImage?
+    let thumbnail: NSImage?
+    let thumbnailUnavailable: Bool
+    let onRequestThumbnail: () -> Void
     let onPaste: () -> Void
     let onPastePlainText: () -> Void
     let onCopyOnly: () -> Void
@@ -472,7 +527,7 @@ private struct ClipboardCardRow: View {
         switch item.kind {
         case .text:
             HStack(alignment: .top, spacing: 8) {
-                if let rgb = item.detectedHexColor {
+                if let rgb = metrics.hexColor {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(Color(red: rgb.r, green: rgb.g, blue: rgb.b))
                         .frame(width: 20, height: 20)
@@ -481,14 +536,14 @@ private struct ClipboardCardRow: View {
                                 .strokeBorder(Color.primary.opacity(0.25), lineWidth: 1)
                         )
                         .padding(.top, 1)
-                } else if item.isURL {
+                } else if metrics.isURL {
                     Image(systemName: "link")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.tint)
                         .padding(.top, 2)
                 }
 
-                Text(item.previewText)
+                Text(metrics.previewText)
                     .font(.system(size: 12.5))
                     .foregroundStyle(.primary)
                     .lineLimit(3)
@@ -498,21 +553,13 @@ private struct ClipboardCardRow: View {
 
         case .image:
             VStack(alignment: .leading, spacing: 5) {
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 260, maxHeight: 108)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                        )
-                } else {
-                    Label("Image unavailable", systemImage: "photo")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
+                AsyncThumbnailView(
+                    image: thumbnail,
+                    loadFailed: thumbnailUnavailable,
+                    imageWidth: item.imageWidth,
+                    imageHeight: item.imageHeight,
+                    onRequestLoad: onRequestThumbnail
+                )
             }
 
         case .files:
@@ -521,11 +568,11 @@ private struct ClipboardCardRow: View {
                     .font(.system(size: 16))
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.previewText)
+                    Text(metrics.previewText)
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
-                    if let first = item.filePaths?.first {
-                        Text((first as NSString).abbreviatingWithTildeInPath)
+                    if let first = metrics.abbreviatedFirstPath {
+                        Text(first)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -598,7 +645,7 @@ private struct ClipboardCardRow: View {
                     .foregroundStyle(.secondary.opacity(0.6))
             }
 
-            Text(relativeTimeString(from: item.lastCopiedAt))
+            Text(relativeTimeString(from: item.lastCopiedAt, relativeTo: referenceDate))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
 
@@ -606,12 +653,12 @@ private struct ClipboardCardRow: View {
 
             switch item.kind {
             case .text:
-                if item.lineCount > 1 {
-                    Text("\(item.lineCount) lines · \(item.characterCount) chars")
+                if metrics.lineCount > 1 {
+                    Text("\(metrics.lineCount) lines · \(metrics.characterCount) chars")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary.opacity(0.8))
                 } else {
-                    Text("\(item.characterCount) chars")
+                    Text("\(metrics.characterCount) chars")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }
@@ -630,8 +677,8 @@ private struct ClipboardCardRow: View {
         }
     }
 
-    private func relativeTimeString(from date: Date) -> String {
-        let elapsed = Date().timeIntervalSince(date)
+    private func relativeTimeString(from date: Date, relativeTo now: Date) -> String {
+        let elapsed = max(0, now.timeIntervalSince(date))
         if elapsed < 10 { return "Just now" }
         if elapsed < 60 { return "\(Int(elapsed))s ago" }
         if elapsed < 3600 { return "\(Int(elapsed / 60))m ago" }

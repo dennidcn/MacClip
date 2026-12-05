@@ -230,4 +230,113 @@ struct MacClipTests {
         #expect(ClipboardMonitor.containsConcealedType(concealed))
         #expect(!ClipboardMonitor.containsConcealedType([.string, .rtf]))
     }
+
+    @Test func viewModelClampsSelectionAndTracksCountsOnStoreMutations() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let a = f.store.addText("alpha")!
+        let b = f.store.addText("beta")!
+        let c = f.store.addText("gamma")!
+
+        let vm = ClipboardPopupViewModel(store: f.store)
+        #expect(vm.visibleItems.count == 3)
+        #expect(vm.totalItemCount == 3)
+        #expect(vm.pinnedCount == 0)
+        #expect(vm.unpinnedCount == 3)
+
+        // Select the last item and delete it; selectedIndex must clamp immediately (not observe stale willSet array).
+        vm.selectedIndex = 2
+        f.store.delete(id: a.id)
+        #expect(vm.visibleItems.count == 2)
+        #expect(vm.selectedIndex == 1)
+        #expect(vm.selectedItem?.id == b.id)
+
+        // Pinning must update counts and visibleItems immediately without changing selectedIndex.
+        f.store.togglePin(id: c.id)
+        #expect(vm.pinnedCount == 1)
+        #expect(vm.unpinnedCount == 1)
+        #expect(vm.visibleItems.first?.isPinned == true)
+    }
+
+    @Test func asciiFastPathAndUnicodeDiacriticSearchMatchEquivalently() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let cafe = f.store.addText("Best café in town", sourceAppName: "Notes")!
+        let plain = f.store.addText("Plain cafe latte", sourceAppName: "Safari")!
+        let ligature = f.store.addText("Open ﬁle now", sourceAppName: "Preview")!
+
+        #expect(cafe.matches(query: "cafe"))
+        #expect(cafe.matches(query: "CAFÉ"))
+        #expect(plain.matches(query: "café"))
+        #expect(plain.matches(query: "SAFARI"))
+        #expect(ligature.matches(query: "file"))
+        #expect(!plain.matches(query: "nonexistent"))
+    }
+
+    @Test func lineCountPreviewHexAndURLDetectionEdgeCases() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let crlf = f.store.addText("line1\r\nline2\r\nline3")!
+        #expect(crlf.lineCount == 3)
+
+        let longText = "   " + String(repeating: "a", count: 450) + "   "
+        let longItem = f.store.addText(longText)!
+        #expect(longItem.previewText.count == 401)
+        #expect(longItem.previewText.hasSuffix("…"))
+
+        let shortHex = f.store.addText("  #0f8  ")!
+        #expect(shortHex.detectedHexColor != nil)
+        #expect(!shortHex.isURL)
+
+        let upperURL = f.store.addText("  HTTPS://EXAMPLE.COM/path  ")!
+        #expect(upperURL.isURL)
+        #expect(upperURL.detectedHexColor == nil)
+    }
+
+    @Test func lazyImagePasteboardProvidesPNGAndOnDemandTIFF() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        // Minimal valid 1x1 PNG created via CoreGraphics
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let cgImage = ctx.makeImage()!
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let pngData = rep.representation(using: .png, properties: [:])!
+
+        let imgItem = f.store.addImage(pngData: pngData, width: 4, height: 4, sourceAppName: "Preview")!
+        let pb = NSPasteboard(name: NSPasteboard.Name("MacClipTests-\(UUID().uuidString)"))
+        let monitor = ClipboardMonitor(pasteboard: pb, store: f.store, settings: f.settings)
+        let pasteService = PasteService(pasteboard: pb, store: f.store, monitor: monitor, settings: f.settings)
+
+        #expect(pasteService.writeItemToPasteboard(imgItem, asPlainText: false))
+        #expect(pb.data(forType: .png) == pngData)
+        let tiffData = pb.data(forType: .tiff)
+        #expect(tiffData != nil && !(tiffData?.isEmpty ?? true))
+    }
+
+    @Test func chronologicalInsertionPreservesRecencyOrder() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let t1 = Date(timeIntervalSince1970: 1_000)
+        let t2 = Date(timeIntervalSince1970: 2_000)
+        let t3 = Date(timeIntervalSince1970: 3_000)
+
+        let newest = f.store.addText("newest", now: t3)!
+        let middle = f.store.addText("middle", now: t2)!
+        let oldest = f.store.addText("oldest", now: t1)!
+
+        #expect(f.store.items.map(\.id) == [newest.id, middle.id, oldest.id])
+    }
 }

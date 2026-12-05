@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import CryptoKit
 import ImageIO
+import os
 
 @MainActor
 public final class ClipboardStore: ObservableObject {
@@ -13,19 +14,32 @@ public final class ClipboardStore: ObservableObject {
     private let historyFileURL: URL
     private let settings: AppSettings
     private let fileManager = FileManager.default
-    /// Downsampled thumbnails only (never full-resolution images); NSCache evicts under memory pressure.
+
+    /// Downsampled thumbnails only (never full-resolution images); NSCache evicts by count and byte cost.
     private let thumbnailCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 120
+        cache.totalCostLimit = 32 * 1024 * 1024 // 32 MB decoded pixel budget
         return cache
     }()
+    /// Serial background queue for off-main-thread thumbnail decoding so scrolling never stalls UI.
+    private let thumbnailQueue = DispatchQueue(label: "MacClip.thumbnails", qos: .userInitiated)
+    /// Deduplicates concurrent async thumbnail requests for the same image filename.
+    private var inFlightThumbnailCompletions: [String: [@MainActor (NSImage?) -> Void]] = [:]
+
     /// Longest edge of list thumbnails in pixels (rows draw at most 260pt wide, so 2x for Retina).
     private static let thumbnailMaxPixelSize = 520
 
-    /// History is written off the main thread, debounced so bursts of copies cause a single write.
+    /// History and bulk cleanup are written off the main thread, debounced so bursts cause a single write.
     private let writeQueue = DispatchQueue(label: "MacClip.history-writer", qos: .utility)
     private var pendingSave: DispatchWorkItem?
+    private var isDirty = false
+    /// Monotonically increasing write generation so superseded queued writes skip redundant encoding.
+    private let latestWriteGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private static let saveDebounce: TimeInterval = 0.3
+
+    private nonisolated static let directoryPermissions: Int = 0o700
+    private nonisolated static let filePermissions: Int = 0o600
 
     public init(storageDirectory: URL? = nil, settings: AppSettings? = nil) {
         self.settings = settings ?? .shared
@@ -39,31 +53,32 @@ public final class ClipboardStore: ObservableObject {
         self.historyFileURL = self.storageDirectory.appendingPathComponent("history.json", isDirectory: false)
 
         ensureDirectoriesExist()
-        hardenStorage()
+        hardenDirectoriesSync()
         load()
+        hardenExistingFilesAsync()
     }
-
-    private static let directoryPermissions: Int = 0o700
-    private static let filePermissions: Int = 0o600
 
     private func ensureDirectoriesExist() {
-        let attrs: [FileAttributeKey: Any] = [.posixPermissions: Self.directoryPermissions]
-        try? fileManager.createDirectory(at: storageDirectory, withIntermediateDirectories: true, attributes: attrs)
-        try? fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true, attributes: attrs)
+        Self.ensureDirectories(storage: storageDirectory, images: imagesDirectory, fileManager: fileManager)
     }
 
-    /// Restricts clipboard history to the current user and keeps it out of Time Machine backups,
-    /// so expired items don't survive in backups. Also tightens files written by older versions.
-    private func hardenStorage() {
+    private nonisolated static func ensureDirectories(storage: URL, images: URL, fileManager: FileManager) {
+        let attrs: [FileAttributeKey: Any] = [.posixPermissions: directoryPermissions]
+        if !fileManager.fileExists(atPath: storage.path) {
+            try? fileManager.createDirectory(at: storage, withIntermediateDirectories: true, attributes: attrs)
+        }
+        if !fileManager.fileExists(atPath: images.path) {
+            try? fileManager.createDirectory(at: images, withIntermediateDirectories: true, attributes: attrs)
+        }
+    }
+
+    /// Ensures the directories themselves are private (0700) and excluded from Time Machine synchronously.
+    private func hardenDirectoriesSync() {
         for dir in [storageDirectory, imagesDirectory] {
-            try? fileManager.setAttributes([.posixPermissions: Self.directoryPermissions], ofItemAtPath: dir.path)
-        }
-        var existingFiles = [historyFileURL]
-        if let images = try? fileManager.contentsOfDirectory(at: imagesDirectory, includingPropertiesForKeys: nil) {
-            existingFiles.append(contentsOf: images)
-        }
-        for file in existingFiles where fileManager.fileExists(atPath: file.path) {
-            try? fileManager.setAttributes([.posixPermissions: Self.filePermissions], ofItemAtPath: file.path)
+            let current = (try? fileManager.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int)
+            if current != Self.directoryPermissions {
+                try? fileManager.setAttributes([.posixPermissions: Self.directoryPermissions], ofItemAtPath: dir.path)
+            }
         }
 
         var values = URLResourceValues()
@@ -72,13 +87,90 @@ public final class ClipboardStore: ObservableObject {
         try? dir.setResourceValues(values)
     }
 
+    /// Tightens permissions on existing files written by older versions off the main thread.
+    private func hardenExistingFilesAsync() {
+        let historyURL = historyFileURL
+        let imagesDir = imagesDirectory
+        let targetPermissions = Self.filePermissions
+        writeQueue.async {
+            let fm = FileManager.default
+            var existingFiles = [historyURL]
+            if let images = try? fm.contentsOfDirectory(at: imagesDir, includingPropertiesForKeys: nil) {
+                existingFiles.append(contentsOf: images)
+            }
+            for file in existingFiles where fm.fileExists(atPath: file.path) {
+                let current = (try? fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int)
+                if current != targetPermissions {
+                    try? fm.setAttributes([.posixPermissions: targetPermissions], ofItemAtPath: file.path)
+                }
+            }
+        }
+    }
+
+    /// Atomically writes `data` to `url` with `0o600` permissions from creation (no world-readable window).
+    private nonisolated static func writeFileAtomically(_ data: Data, to url: URL, permissions: Int = filePermissions) throws {
+        let dir = url.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(permissions))
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        _ = fchmod(fd, mode_t(permissions))
+
+        var writeError: Error?
+        data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = write(fd, baseAddress.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    writeError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    break
+                }
+                remaining -= written
+                offset += written
+            }
+        }
+
+        let closeResult = close(fd)
+        if let writeError {
+            unlink(tempURL.path)
+            throw writeError
+        }
+        if closeResult != 0 {
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            unlink(tempURL.path)
+            throw err
+        }
+
+        if rename(tempURL.path, url.path) != 0 {
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            unlink(tempURL.path)
+            throw err
+        }
+    }
+
     private func writeProtected(_ data: Data, to url: URL) throws {
-        try data.write(to: url, options: .atomic)
-        try? fileManager.setAttributes([.posixPermissions: Self.filePermissions], ofItemAtPath: url.path)
+        do {
+            try Self.writeFileAtomically(data, to: url, permissions: Self.filePermissions)
+        } catch {
+            ensureDirectoriesExist()
+            try Self.writeFileAtomically(data, to: url, permissions: Self.filePermissions)
+        }
     }
 
     public func filteredItems(filter: ClipboardFilter, query: String) -> [ClipboardItem] {
-        items.filter { item in
+        Self.filterItems(items, filter: filter, query: query)
+    }
+
+    static func filterItems(_ source: [ClipboardItem], filter: ClipboardFilter, query: String) -> [ClipboardItem] {
+        let compiled = ClipboardItem.SearchQuery(query)
+        if filter == .all && compiled.isEmpty {
+            return source
+        }
+        return source.filter { item in
             let matchesFilter: Bool
             switch filter {
             case .all:
@@ -90,16 +182,24 @@ public final class ClipboardStore: ObservableObject {
             case .images:
                 matchesFilter = item.kind == .image
             }
-            return matchesFilter && item.matches(query: query)
+            return matchesFilter && item.matches(compiled: compiled)
         }
     }
 
     public var pinnedCount: Int {
-        items.filter(\.isPinned).count
+        items.reduce(0) { $0 + ($1.isPinned ? 1 : 0) }
     }
 
     public var unpinnedCount: Int {
-        items.filter { !$0.isPinned }.count
+        items.reduce(0) { $0 + ($1.isPinned ? 0 : 1) }
+    }
+
+    /// Returns the index at which an item with `timestamp` should be inserted to preserve recency order.
+    private func insertionIndex(for timestamp: Date) -> Int {
+        guard let first = items.first, timestamp < first.lastCopiedAt else {
+            return 0
+        }
+        return items.firstIndex(where: { $0.lastCopiedAt <= timestamp }) ?? items.endIndex
     }
 
     @discardableResult
@@ -110,20 +210,20 @@ public final class ClipboardStore: ObservableObject {
         sourceBundleID: String? = nil,
         now: Date = Date()
     ) -> ClipboardItem? {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard ClipboardItem.hasNonWhitespace(text) else {
             return nil
         }
 
-        let hash = Self.sha256Hex(Data(("text:" + text).utf8))
+        let hash = Self.sha256Hex(prefix: "text:", string: text)
         if let idx = items.firstIndex(where: { $0.contentHash == hash }) {
             var existing = items.remove(at: idx)
-            existing.lastCopiedAt = now
+            existing.lastCopiedAt = max(existing.lastCopiedAt, now)
             if rtfData != nil {
                 existing.rtfData = rtfData
             }
             if let app = sourceAppName { existing.sourceAppName = app }
             if let bid = sourceBundleID { existing.sourceBundleID = bid }
-            items.insert(existing, at: 0)
+            items.insert(existing, at: insertionIndex(for: existing.lastCopiedAt))
             save()
             return existing
         }
@@ -139,7 +239,7 @@ public final class ClipboardStore: ObservableObject {
             lastCopiedAt: now,
             isPinned: false
         )
-        items.insert(item, at: 0)
+        items.insert(item, at: insertionIndex(for: now))
         trimToLimit()
         save()
         return item
@@ -159,10 +259,10 @@ public final class ClipboardStore: ObservableObject {
 
         if let idx = items.firstIndex(where: { $0.contentHash == hash }) {
             var existing = items.remove(at: idx)
-            existing.lastCopiedAt = now
+            existing.lastCopiedAt = max(existing.lastCopiedAt, now)
             if let app = sourceAppName { existing.sourceAppName = app }
             if let bid = sourceBundleID { existing.sourceBundleID = bid }
-            items.insert(existing, at: 0)
+            items.insert(existing, at: insertionIndex(for: existing.lastCopiedAt))
             save()
             return existing
         }
@@ -171,7 +271,6 @@ public final class ClipboardStore: ObservableObject {
         let fileName = "\(id.uuidString).png"
         let fileURL = imagesDirectory.appendingPathComponent(fileName)
         do {
-            ensureDirectoriesExist()
             try writeProtected(pngData, to: fileURL)
         } catch {
             return nil
@@ -190,9 +289,10 @@ public final class ClipboardStore: ObservableObject {
             lastCopiedAt: now,
             isPinned: false
         )
-        items.insert(item, at: 0)
+        items.insert(item, at: insertionIndex(for: now))
         trimToLimit()
         save()
+        warmThumbnailCache(pngData: pngData, fileName: fileName)
         return item
     }
 
@@ -205,15 +305,14 @@ public final class ClipboardStore: ObservableObject {
     ) -> ClipboardItem? {
         let cleaned = paths.filter { !$0.isEmpty }
         guard !cleaned.isEmpty else { return nil }
-        let joined = cleaned.joined(separator: "\n")
-        let hash = Self.sha256Hex(Data(("files:" + joined).utf8))
+        let hash = Self.sha256Hex(files: cleaned)
 
         if let idx = items.firstIndex(where: { $0.contentHash == hash }) {
             var existing = items.remove(at: idx)
-            existing.lastCopiedAt = now
+            existing.lastCopiedAt = max(existing.lastCopiedAt, now)
             if let app = sourceAppName { existing.sourceAppName = app }
             if let bid = sourceBundleID { existing.sourceBundleID = bid }
-            items.insert(existing, at: 0)
+            items.insert(existing, at: insertionIndex(for: existing.lastCopiedAt))
             save()
             return existing
         }
@@ -228,7 +327,7 @@ public final class ClipboardStore: ObservableObject {
             lastCopiedAt: now,
             isPinned: false
         )
-        items.insert(item, at: 0)
+        items.insert(item, at: insertionIndex(for: now))
         trimToLimit()
         save()
         return item
@@ -243,34 +342,36 @@ public final class ClipboardStore: ObservableObject {
     public func delete(id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         let removed = items.remove(at: idx)
-        removeImageFileIfUnused(removed)
+        removeImageFileSynchronouslyIfUnused(removed)
         save()
     }
 
     /// Clears all unpinned items while keeping pinned items intact (matches Windows Clipboard).
     public func clearUnpinned() {
         let removed = items.filter { !$0.isPinned }
+        guard !removed.isEmpty else { return }
         items.removeAll { !$0.isPinned }
-        for item in removed {
-            removeImageFileIfUnused(item)
-        }
+        removeImageFilesInBackgroundIfUnused(removed)
         save()
     }
 
     public func clearAllIncludingPinned() {
+        guard !items.isEmpty else { return }
         let removed = items
         items.removeAll()
-        for item in removed {
-            removeImageFileIfUnused(item)
-        }
+        removeImageFilesInBackgroundIfUnused(removed)
         save()
     }
 
     public func bumpToTop(id: UUID, now: Date = Date()) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        var item = items.remove(at: idx)
-        item.lastCopiedAt = now
-        items.insert(item, at: 0)
+        if idx == 0 {
+            items[0].lastCopiedAt = now
+        } else {
+            var item = items.remove(at: idx)
+            item.lastCopiedAt = now
+            items.insert(item, at: 0)
+        }
         save()
     }
 
@@ -286,35 +387,118 @@ public final class ClipboardStore: ObservableObject {
         return imagesDirectory.appendingPathComponent(fileName)
     }
 
-    /// Returns a downsampled thumbnail for list display.
+    /// O(1) memory-only thumbnail lookup that never performs disk I/O or decoding on the main thread.
+    public func cachedImage(for item: ClipboardItem) -> NSImage? {
+        guard let fileName = item.imageFileName else { return nil }
+        return thumbnailCache.object(forKey: fileName as NSString)
+    }
+
+    /// Decodes a downsampled thumbnail off the main thread (deduplicating concurrent requests for the same file)
+    /// and delivers the result on `@MainActor`.
+    public func loadThumbnail(for item: ClipboardItem, completion: @escaping @MainActor (NSImage?) -> Void) {
+        guard let fileName = item.imageFileName else {
+            completion(nil)
+            return
+        }
+        if let cached = thumbnailCache.object(forKey: fileName as NSString) {
+            completion(cached)
+            return
+        }
+        guard let url = imageURL(for: item) else {
+            completion(nil)
+            return
+        }
+
+        if inFlightThumbnailCompletions[fileName] != nil {
+            inFlightThumbnailCompletions[fileName]?.append(completion)
+            return
+        }
+        inFlightThumbnailCompletions[fileName] = [completion]
+
+        let maxPixelSize = Self.thumbnailMaxPixelSize
+        thumbnailQueue.async { [weak self] in
+            let decoded = Self.decodeThumbnail(fromURL: url, maxPixelSize: maxPixelSize)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let image: NSImage?
+                if let (cgImage, cost) = decoded {
+                    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    self.thumbnailCache.setObject(nsImage, forKey: fileName as NSString, cost: cost)
+                    image = nsImage
+                } else {
+                    image = nil
+                }
+                let callbacks = self.inFlightThumbnailCompletions.removeValue(forKey: fileName) ?? []
+                for cb in callbacks {
+                    cb(image)
+                }
+            }
+        }
+    }
+
+    /// Returns a downsampled thumbnail synchronously (cache hit fast path, synchronous decode on miss).
+    /// UI rows should prefer `cachedImage(for:)` + `loadThumbnail(for:completion:)` to avoid main-thread stalls.
     public func image(for item: ClipboardItem) -> NSImage? {
         guard let fileName = item.imageFileName else { return nil }
         if let cached = thumbnailCache.object(forKey: fileName as NSString) {
             return cached
         }
         guard let url = imageURL(for: item),
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+              let (cgImage, cost) = Self.decodeThumbnail(fromURL: url, maxPixelSize: Self.thumbnailMaxPixelSize) else {
             return nil
         }
+        let img = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        thumbnailCache.setObject(img, forKey: fileName as NSString, cost: cost)
+        return img
+    }
+
+    private func warmThumbnailCache(pngData: Data, fileName: String) {
+        let maxPixelSize = Self.thumbnailMaxPixelSize
+        thumbnailQueue.async { [weak self] in
+            guard let (cgImage, cost) = Self.decodeThumbnail(fromData: pngData, maxPixelSize: maxPixelSize) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.items.contains(where: { $0.imageFileName == fileName }) else { return }
+                let img = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                self.thumbnailCache.setObject(img, forKey: fileName as NSString, cost: cost)
+            }
+        }
+    }
+
+    private nonisolated static func decodeThumbnail(fromURL url: URL, maxPixelSize: Int) -> (CGImage, Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return decodeThumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func decodeThumbnail(fromData data: Data, maxPixelSize: Int) -> (CGImage, Int)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return decodeThumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func decodeThumbnail(from source: CGImageSource, maxPixelSize: Int) -> (CGImage, Int)? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: Self.thumbnailMaxPixelSize
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        let img = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        thumbnailCache.setObject(img, forKey: fileName as NSString)
-        return img
+        let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+        return (cgImage, cost)
     }
 
     /// Removes unpinned items older than the configured retention duration (defaults to 1 hour).
     @discardableResult
     public func pruneExpired(now: Date = Date()) -> Int {
         guard let maxAge = settings.retentionDuration.timeInterval else { return 0 }
+        guard !items.isEmpty else { return 0 }
 
         var kept: [ClipboardItem] = []
+        kept.reserveCapacity(items.count)
         var expired: [ClipboardItem] = []
 
         for item in items {
@@ -327,9 +511,7 @@ public final class ClipboardStore: ObservableObject {
 
         guard !expired.isEmpty else { return 0 }
         items = kept
-        for item in expired {
-            removeImageFileIfUnused(item)
-        }
+        removeImageFilesInBackgroundIfUnused(expired)
         save()
         return expired.count
     }
@@ -338,6 +520,7 @@ public final class ClipboardStore: ObservableObject {
         let limit = max(10, settings.maxHistoryCount)
         var unpinnedSeen = 0
         var kept: [ClipboardItem] = []
+        kept.reserveCapacity(items.count)
         var removed: [ClipboardItem] = []
 
         for item in items {
@@ -355,13 +538,11 @@ public final class ClipboardStore: ObservableObject {
 
         if !removed.isEmpty {
             items = kept
-            for item in removed {
-                removeImageFileIfUnused(item)
-            }
+            removeImageFilesInBackgroundIfUnused(removed)
         }
     }
 
-    private func removeImageFileIfUnused(_ item: ClipboardItem) {
+    private func removeImageFileSynchronouslyIfUnused(_ item: ClipboardItem) {
         guard let fileName = item.imageFileName else { return }
         let stillReferenced = items.contains { $0.imageFileName == fileName }
         guard !stillReferenced else { return }
@@ -370,9 +551,35 @@ public final class ClipboardStore: ObservableObject {
         try? fileManager.removeItem(at: url)
     }
 
+    private func removeImageFilesInBackgroundIfUnused(_ removed: [ClipboardItem]) {
+        let activeFiles = Set(items.compactMap(\.imageFileName))
+        var urlsToDelete: [URL] = []
+        var seen = Set<String>()
+        for item in removed {
+            guard let fileName = item.imageFileName,
+                  !activeFiles.contains(fileName),
+                  seen.insert(fileName).inserted else {
+                continue
+            }
+            thumbnailCache.removeObject(forKey: fileName as NSString)
+            if let url = imageURL(for: item) {
+                urlsToDelete.append(url)
+            }
+        }
+        guard !urlsToDelete.isEmpty else { return }
+        let urls = urlsToDelete
+        writeQueue.async {
+            let fm = FileManager.default
+            for url in urls {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
     /// Schedules a debounced background write of the history. Use `flush()` when the data must be
     /// on disk before continuing (app quit, tests).
     public func save() {
+        isDirty = true
         pendingSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -383,24 +590,45 @@ public final class ClipboardStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.saveDebounce, execute: work)
     }
 
-    /// Writes the current history immediately and waits for any in-flight background write.
+    /// Writes any pending history changes immediately and waits for any in-flight background writes/cleanups.
     public func flush() {
-        writeSnapshot(synchronously: true)
+        if isDirty || pendingSave != nil {
+            writeSnapshot(synchronously: true)
+        } else {
+            writeQueue.sync {}
+        }
     }
 
     private func writeSnapshot(synchronously: Bool) {
         pendingSave?.cancel()
         pendingSave = nil
-        ensureDirectoriesExist()
+        isDirty = false
+
+        let generation = latestWriteGeneration.withLock { state -> UInt64 in
+            state &+= 1
+            return state
+        }
         let snapshot = items
         let url = historyFileURL
+        let storageDir = storageDirectory
+        let imagesDir = imagesDirectory
         let permissions = Self.filePermissions
+        let genLock = latestWriteGeneration
+
         let job: @Sendable () -> Void = {
+            // Skip superseded snapshots if a newer save was scheduled while this job waited in writeQueue.
+            let currentGen = genLock.withLock { $0 }
+            guard currentGen == generation else { return }
+
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             guard let data = try? encoder.encode(snapshot) else { return }
-            try? data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+            do {
+                try Self.writeFileAtomically(data, to: url, permissions: permissions)
+            } catch {
+                Self.ensureDirectories(storage: storageDir, images: imagesDir, fileManager: FileManager.default)
+                try? Self.writeFileAtomically(data, to: url, permissions: permissions)
+            }
         }
         if synchronously {
             writeQueue.sync(execute: job)
@@ -418,9 +646,13 @@ public final class ClipboardStore: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         if let decoded = try? decoder.decode([ClipboardItem].self, from: data) {
             // Drop image entries whose file name isn't one we would have generated.
-            items = decoded.filter { item in
+            let sanitized = decoded.filter { item in
                 guard item.kind == .image else { return true }
                 return item.imageFileName.map(Self.isSafeImageFileName) ?? false
+            }
+            items = sanitized
+            if sanitized.count != decoded.count {
+                save()
             }
             _ = pruneExpired()
             pruneOrphanImages()
@@ -433,9 +665,11 @@ public final class ClipboardStore: ObservableObject {
 
     private func quarantineCorruptHistory() {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let suffix = UUID().uuidString.prefix(8)
         let backupURL = storageDirectory.appendingPathComponent(
-            "history.corrupt-\(formatter.string(from: Date())).json",
+            "history.corrupt-\(formatter.string(from: Date()))-\(suffix).json",
             isDirectory: false
         )
         try? fileManager.moveItem(at: historyFileURL, to: backupURL)
@@ -446,13 +680,69 @@ public final class ClipboardStore: ObservableObject {
         guard let contents = try? fileManager.contentsOfDirectory(atPath: imagesDirectory.path) else {
             return
         }
-        for file in contents where !activeFiles.contains(file) {
-            try? fileManager.removeItem(at: imagesDirectory.appendingPathComponent(file))
+        // Snapshot the exact orphan URLs before returning so newly added images can never be deleted asynchronously.
+        let orphanURLs = contents.compactMap { file -> URL? in
+            guard !activeFiles.contains(file) else { return nil }
+            return imagesDirectory.appendingPathComponent(file)
+        }
+        guard !orphanURLs.isEmpty else { return }
+        writeQueue.async {
+            let fm = FileManager.default
+            for url in orphanURLs {
+                try? fm.removeItem(at: url)
+            }
         }
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static func hexString(from digest: SHA256.Digest) -> String {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        var i = 0
+        for byte in digest {
+            bytes[i] = hexDigits[Int(byte >> 4)]
+            bytes[i + 1] = hexDigits[Int(byte & 0x0F)]
+            i += 2
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func hashStringUTF8(_ string: String, into hasher: inout SHA256) {
+        let hashed = string.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+            return true
+        } ?? false
+        if !hashed {
+            hasher.update(data: Data(string.utf8))
+        }
+    }
+
+    private static func sha256Hex(prefix: StaticString, string: String) -> String {
+        var hasher = SHA256()
+        prefix.withUTF8Buffer { buf in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+        }
+        hashStringUTF8(string, into: &hasher)
+        return hexString(from: hasher.finalize())
+    }
+
+    private static func sha256Hex(files: [String]) -> String {
+        var hasher = SHA256()
+        let prefix: StaticString = "files:"
+        prefix.withUTF8Buffer { buf in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+        }
+        let newline: UInt8 = 0x0A
+        for (index, path) in files.enumerated() {
+            if index > 0 {
+                withUnsafeBytes(of: newline) { hasher.update(bufferPointer: $0) }
+            }
+            hashStringUTF8(path, into: &hasher)
+        }
+        return hexString(from: hasher.finalize())
+    }
+
     public static func sha256Hex(_ data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        hexString(from: SHA256.hash(data: data))
     }
 }

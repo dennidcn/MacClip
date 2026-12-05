@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ImageIO
+import UniformTypeIdentifiers
 
 /// Polls NSPasteboard.general on a lightweight timer and records copied text, images, and files.
 @MainActor
@@ -22,9 +23,14 @@ public final class ClipboardMonitor {
     public static let maxImageBytes = 30 * 1024 * 1024
     public static let maxImagePixels = 40_000_000
 
+    private static let legacyFilenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+    private static let utf16TextType = NSPasteboard.PasteboardType("public.utf16-plain-text")
+    private static let legacyStringType = NSPasteboard.PasteboardType("NSStringPboardType")
+
     private let pasteboard: NSPasteboard
     private let store: ClipboardStore
     private let settings: AppSettings
+    private let imageProcessingQueue = DispatchQueue(label: "MacClip.image-encoder", qos: .userInitiated)
     private var timer: Timer?
     private var lastChangeCount: Int
 
@@ -47,10 +53,12 @@ public final class ClipboardMonitor {
             captureCurrentPasteboard()
         }
         let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.checkForChanges()
             }
         }
+        // Allow macOS timer coalescing to reduce idle CPU wakeups and energy impact.
+        timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -73,8 +81,13 @@ public final class ClipboardMonitor {
     }
 
     public static func containsConcealedType(_ types: [NSPasteboard.PasteboardType]) -> Bool {
-        let rawTypes = Set(types.map(\.rawValue))
-        return !rawTypes.isDisjoint(with: concealedTypes)
+        types.contains { concealedTypes.contains($0.rawValue) }
+    }
+
+    private enum PlainTextReadResult {
+        case none
+        case oversized
+        case text(String)
     }
 
     public func captureCurrentPasteboard() {
@@ -91,78 +104,149 @@ public final class ClipboardMonitor {
             return
         }
 
+        let capturedAt = Date()
         let frontApp = NSWorkspace.shared.frontmostApplication
         let appName = frontApp?.localizedName
         let bundleID = frontApp?.bundleIdentifier
 
-        // 1. Check copied file URLs from Finder first
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [
-            .urlReadingFileURLsOnly: true
-        ]) as? [URL], !urls.isEmpty {
-            let paths = urls.map(\.path)
-            guard unchanged() else { return }
-            store.addFiles(paths, sourceAppName: appName, sourceBundleID: bundleID)
-            return
+        // 1. Check copied file URLs from Finder first (only when file URL types are actually advertised).
+        if types.contains(.fileURL) || types.contains(Self.legacyFilenamesType) {
+            if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [
+                .urlReadingFileURLsOnly: true
+            ]) as? [URL], !urls.isEmpty {
+                let paths = urls.map(\.path)
+                guard unchanged() else { return }
+                store.addFiles(paths, sourceAppName: appName, sourceBundleID: bundleID, now: capturedAt)
+                return
+            }
         }
 
-        // 2. Check images (when there isn't meaningful plain text accompanying a webpage icon, or when pure image)
-        let hasPlainText = (pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-        if !hasPlainText, let (pngData, width, height) = extractImagePNG() {
-            guard unchanged() else { return }
-            store.addImage(
-                pngData: pngData,
-                width: width,
-                height: height,
-                sourceAppName: appName,
-                sourceBundleID: bundleID
-            )
+        // 2. Read plain text ONCE (checking raw UTF-8 byte length before decoding into a String).
+        let textResult = readPlainText(types: types)
+        switch textResult {
+        case .oversized:
+            // Oversized text is intentionally dropped rather than falling through to an accompanying image.
             return
-        }
 
-        // 3. Plain / Rich text
-        if let text = pasteboard.string(forType: .string),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard text.utf8.count <= Self.maxTextBytes else { return }
+        case .text(let text):
             // Oversized formatting is dropped; the plain text is still kept.
-            let rtfData = pasteboard.data(forType: .rtf).flatMap { $0.count <= Self.maxRTFBytes ? $0 : nil }
+            let rtfData: Data?
+            if types.contains(.rtf), let data = pasteboard.data(forType: .rtf), data.count <= Self.maxRTFBytes {
+                rtfData = data
+            } else {
+                rtfData = nil
+            }
             guard unchanged() else { return }
             store.addText(
                 text,
                 rtfData: rtfData,
                 sourceAppName: appName,
-                sourceBundleID: bundleID
+                sourceBundleID: bundleID,
+                now: capturedAt
             )
             return
+
+        case .none:
+            break
         }
 
-        // 4. Fallback image capture if text was empty/whitespace
-        if let (pngData, width, height) = extractImagePNG() {
+        // 3. Pure image capture (or fallback when text was absent/whitespace-only) — only checked once.
+        captureImageIfPresent(
+            types: types,
+            unchanged: unchanged,
+            sourceAppName: appName,
+            sourceBundleID: bundleID,
+            capturedAt: capturedAt
+        )
+    }
+
+    private func readPlainText(types: [NSPasteboard.PasteboardType]) -> PlainTextReadResult {
+        let hasUTF8 = types.contains(.string)
+        let hasLegacy = hasUTF8 || types.contains(Self.utf16TextType) || types.contains(Self.legacyStringType)
+        guard hasLegacy else { return .none }
+
+        let candidate: String?
+        if hasUTF8, let rawData = pasteboard.data(forType: .string) {
+            guard rawData.count <= Self.maxTextBytes else { return .oversized }
+            if let decoded = String(data: rawData, encoding: .utf8) {
+                candidate = decoded
+            } else {
+                candidate = pasteboard.string(forType: .string)
+            }
+        } else {
+            candidate = pasteboard.string(forType: .string)
+        }
+
+        guard let text = candidate else { return .none }
+        guard text.utf8.count <= Self.maxTextBytes else { return .oversized }
+        guard ClipboardItem.hasNonWhitespace(text) else { return .none }
+        return .text(text)
+    }
+
+    private func captureImageIfPresent(
+        types: [NSPasteboard.PasteboardType],
+        unchanged: () -> Bool,
+        sourceAppName: String?,
+        sourceBundleID: String?,
+        capturedAt: Date
+    ) {
+        if types.contains(.png),
+           let pngData = pasteboard.data(forType: .png),
+           let (width, height) = Self.acceptableImageSize(pngData) {
             guard unchanged() else { return }
             store.addImage(
                 pngData: pngData,
                 width: width,
                 height: height,
-                sourceAppName: appName,
-                sourceBundleID: bundleID
+                sourceAppName: sourceAppName,
+                sourceBundleID: sourceBundleID,
+                now: capturedAt
             )
+            return
+        }
+
+        if types.contains(.tiff),
+           let tiffData = pasteboard.data(forType: .tiff),
+           Self.acceptableImageSize(tiffData) != nil {
+            guard unchanged() else { return }
+            let maxBytes = Self.maxImageBytes
+            // Encode large TIFF bitmaps to PNG off the main thread so copying 5K screenshots never freezes UI.
+            imageProcessingQueue.async { [weak self] in
+                guard let (pngData, width, height) = Self.convertTIFFToPNG(tiffData, maxBytes: maxBytes) else {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.store.addImage(
+                        pngData: pngData,
+                        width: width,
+                        height: height,
+                        sourceAppName: sourceAppName,
+                        sourceBundleID: sourceBundleID,
+                        now: capturedAt
+                    )
+                }
+            }
         }
     }
 
-    private func extractImagePNG() -> (Data, Int, Int)? {
-        if let pngData = pasteboard.data(forType: .png),
-           let (width, height) = Self.acceptableImageSize(pngData) {
-            return (pngData, width, height)
+    private nonisolated static func convertTIFFToPNG(_ tiffData: Data, maxBytes: Int) -> (Data, Int, Int)? {
+        guard let source = CGImageSourceCreateWithData(tiffData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
         }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
 
-        if let tiffData = pasteboard.data(forType: .tiff),
-           Self.acceptableImageSize(tiffData) != nil,
-           let rep = NSBitmapImageRep(data: tiffData),
-           let pngData = rep.representation(using: .png, properties: [:]),
-           pngData.count <= Self.maxImageBytes {
-            return (pngData, rep.pixelsWide, rep.pixelsHigh)
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
         }
-
-        return nil
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        let pngData = out as Data
+        guard pngData.count <= maxBytes else { return nil }
+        return (pngData, width, height)
     }
 
     /// Reads pixel dimensions from the image header without decoding it, and rejects images that are

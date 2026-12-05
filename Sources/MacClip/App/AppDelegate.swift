@@ -10,8 +10,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var pasteService = PasteService(store: store, monitor: monitor, settings: settings)
     private var popupController: ClipboardPopupController?
     private var settingsWindow: NSWindow?
+    private var settingsWindowObservers: [NSObjectProtocol] = []
     private let settingsViewModel = SettingsViewModel()
     private var expirationTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenuBar()
@@ -23,11 +25,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         registerGlobalHotkey(settings.hotkey)
         monitor.start()
         startExpirationTimer()
+        observeSystemWake()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
         expirationTimer?.invalidate()
         expirationTimer = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        for observer in settingsWindowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        settingsWindowObservers.removeAll()
+        settingsViewModel.stopRecording()
+        pasteService.cancelPendingPaste()
         monitor.stop()
         GlobalHotkeyManager.shared.unregister()
         // Drop expired items before quitting so they don't sit on disk until the next launch.
@@ -38,12 +51,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startExpirationTimer() {
         expirationTimer?.invalidate()
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.store.pruneExpired()
+            MainActor.assumeIsolated {
+                _ = self?.store.pruneExpired()
             }
         }
+        // Coalesce wakeups with other system timers to minimize idle energy impact.
+        timer.tolerance = 5.0
         RunLoop.main.add(timer, forMode: .common)
         expirationTimer = timer
+    }
+
+    private func observeSystemWake() {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                _ = self?.store.pruneExpired()
+            }
+        }
     }
 
     private func setupPopupController() {
@@ -117,23 +147,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
-    private func registerGlobalHotkey(_ config: HotkeyConfig) -> Bool {
+    private func registerGlobalHotkey(_ config: HotkeyConfig, updateLabel: Bool = true) -> Bool {
         let ok = GlobalHotkeyManager.shared.register(config: config) { [weak self] in
             self?.popupController?.toggle()
         }
-        refreshMenuShortcutLabel(registered: ok)
+        if updateLabel {
+            refreshMenuShortcutLabel(registered: ok)
+        }
         return ok
     }
 
     /// Tries `config`; saves it only if the system accepted it, otherwise restores the previous shortcut.
     private func changeGlobalHotkey(to config: HotkeyConfig) -> Bool {
         let previous = settings.hotkey
-        if registerGlobalHotkey(config) {
+        if registerGlobalHotkey(config, updateLabel: false) {
             settings.hotkey = config
             refreshMenuShortcutLabel(registered: true)
             return true
         }
-        registerGlobalHotkey(previous)
+        registerGlobalHotkey(previous, updateLabel: true)
         return false
     }
 
@@ -173,6 +205,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         window.center()
         window.contentView = NSHostingView(rootView: view)
         self.settingsWindow = window
+
+        // Ensure hotkey recording is always cancelled if the Settings window is closed or loses focus
+        // (SwiftUI's onDisappear does not reliably fire for reusable NSWindows with isReleasedWhenClosed = false).
+        let center = NotificationCenter.default
+        let stopHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.settingsViewModel.stopRecording()
+            }
+        }
+        settingsWindowObservers = [
+            center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main, using: stopHandler),
+            center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main, using: stopHandler)
+        ]
 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
