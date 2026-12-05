@@ -7,17 +7,30 @@ EXECUTABLE_NAME="MacClip"
 # Use a reverse-DNS identifier you control when publishing builds, e.g. io.github.<you>.macclip.
 # Changing it resets the app's saved settings and its Accessibility / Login Item approvals.
 BUNDLE_ID="${BUNDLE_ID:-com.macclip.clipboardhistory}"
+VERSION="${VERSION:-1.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+UNIVERSAL="${UNIVERSAL:-0}"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 
-echo "Building $EXECUTABLE_NAME (release)..."
 cd "$ROOT_DIR"
-swift build -c release
+SWIFT_BUILD_ARGS=(-c release)
+if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]]; then
+    SWIFT_BUILD_ARGS+=(--disable-sandbox)
+fi
+if [[ "$UNIVERSAL" == "1" ]]; then
+    echo "Building $EXECUTABLE_NAME $VERSION (universal arm64 + x86_64 release)..."
+    SWIFT_BUILD_ARGS+=(--arch arm64 --arch x86_64)
+else
+    echo "Building $EXECUTABLE_NAME $VERSION (release)..."
+fi
 
-BIN_PATH="$(swift build -c release --show-bin-path)/$EXECUTABLE_NAME"
+swift build "${SWIFT_BUILD_ARGS[@]}"
+
+BIN_PATH="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)/$EXECUTABLE_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: Release binary not found at $BIN_PATH"
     exit 1
@@ -150,9 +163,9 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -176,4 +189,5 @@ else
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 fi
 
-echo "Done! Built: $APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+echo "Done! Built: $APP_BUNDLE (v$VERSION)"
