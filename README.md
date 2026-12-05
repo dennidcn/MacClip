@@ -2,6 +2,13 @@
 
 A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboard manager inspired by Windows `Win + V`.
 
+<p align="center">
+  <img src="assets/hero.png" alt="MacClip floating clipboard history popup in macOS Dark Mode and Light Mode showing text, #hex color swatches, image thumbnails, URLs, and Finder files" width="840" />
+</p>
+<p align="center">
+  <em>Native frosted-glass popup in Dark &amp; Light Mode — with pinned items, <code>#hex</code> color swatches, image thumbnails, URLs, Finder files, and <code>⌘1</code>–<code>⌘9</code> quick-paste.</em>
+</p>
+
 ## Download & Install (macOS 14+)
 
 1. Download **`Clipboard-History-1.0.0.dmg`** from the latest GitHub Release.
@@ -31,6 +38,24 @@ A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboa
   - Captures text, rich text, URLs, `#hex` color swatches, images/screenshots (with async thumbnails and lazy TIFF pasteboard promises), and copied Finder files. Very large copies are skipped (text over 5 MB, images over 30 MB or 40 megapixels).
   - Skips copies that the source app marks as concealed or transient using the [nspasteboard.org](http://nspasteboard.org) convention (e.g. 1Password). Password managers that don't set these markers will still be captured.
   - Instant live search bar + filter tabs (**All**, **Pinned**, **Text**, **Images**).
+
+### Instant Search & Filter Tabs
+
+<p align="center">
+  <img src="assets/search-and-filters.png" alt="MacClip live search filtering across code, URLs, and files alongside the Images filter tab showing screenshot and graphic thumbnails" width="840" />
+</p>
+<p align="center">
+  <em>Filter your clipboard history in real time by keyword, source app, or content type (All, Pinned, Text, Images).</em>
+</p>
+
+### Settings, Shortcut Recorder & Auto-Wipe
+
+<p align="center">
+  <img src="assets/settings.png" alt="MacClip Settings window showing the global shortcut recorder, Windows-style preset, auto-paste behavior, Accessibility status, and 1-hour auto-wipe retention" width="660" />
+</p>
+<p align="center">
+  <em>Configure your global shortcut (including the Windows-style <code>⌃V</code> preset), auto-paste behavior, retention duration, and privacy options.</em>
+</p>
 
 ## Build from Source & Package a Release DMG
 
