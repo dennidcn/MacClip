@@ -7,9 +7,11 @@ EXECUTABLE_NAME="MacClip"
 # Use a reverse-DNS identifier you control when publishing builds, e.g. io.github.<you>.macclip.
 # Changing it resets the app's saved settings and its Accessibility / Login Item approvals.
 BUNDLE_ID="${BUNDLE_ID:-com.macclip.clipboardhistory}"
-VERSION="${VERSION:-1.1.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-2}"
+VERSION="${VERSION:-1.2.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-3}"
 UNIVERSAL="${UNIVERSAL:-0}"
+SU_FEED_URL="${SU_FEED_URL:-https://github.com/dennidcn/MacClip/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-9hD4EcGLAXCDnRrKPnfXlAFu70haR0uYP+w+G/GmIMQ=}"
 
 if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
     echo "Error: Invalid BUNDLE_ID '$BUNDLE_ID' (must be reverse-DNS alphanumeric/hyphen segments)." >&2
@@ -23,14 +25,24 @@ if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
     echo "Error: Invalid BUILD_NUMBER '$BUILD_NUMBER' (expected positive integer)." >&2
     exit 1
 fi
+if [[ -n "$SPARKLE_PUBLIC_KEY" && ! "$SPARKLE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/=]+$ ]]; then
+    echo "Error: Invalid SPARKLE_PUBLIC_KEY (expected base64)." >&2
+    exit 1
+fi
+if [[ -n "$SU_FEED_URL" && ! "$SU_FEED_URL" =~ ^https://[^[:space:]\<\&\"\']+$ ]]; then
+    echo "Error: Invalid SU_FEED_URL '$SU_FEED_URL' (expected HTTPS URL)." >&2
+    exit 1
+fi
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
+FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RESOURCES_DIR="$CONTENTS/Resources"
 
 cd "$ROOT_DIR"
-SWIFT_BUILD_ARGS=(-c release)
+
+SWIFT_BUILD_ARGS=(-c release --product "$EXECUTABLE_NAME")
 if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]]; then
     SWIFT_BUILD_ARGS+=(--disable-sandbox)
 fi
@@ -51,9 +63,20 @@ fi
 
 echo "Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
 chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
+
+# Embed Sparkle.framework from SwiftPM artifacts.
+SPARKLE_FW="$(find "$ROOT_DIR/.build/artifacts" -path "*/macos-*/Sparkle.framework" -type d 2>/dev/null | head -n 1 || true)"
+if [[ -z "$SPARKLE_FW" ]]; then
+    SPARKLE_FW="$(find "$ROOT_DIR/.build" -name "Sparkle.framework" -type d 2>/dev/null | head -n 1 || true)"
+fi
+if [[ -z "$SPARKLE_FW" ]]; then
+    echo "Error: Sparkle.framework not found under .build" >&2
+    exit 1
+fi
+ditto "$SPARKLE_FW" "$FRAMEWORKS_DIR/Sparkle.framework"
 
 # Generate native .icns icon directly in Swift
 swift - "$RESOURCES_DIR/AppIcon.icns" <<'SWIFT_ICON'
@@ -187,21 +210,41 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>$SU_FEED_URL</string>
+    <key>SUPublicEDKey</key>
+    <string>$SPARKLE_PUBLIC_KEY</string>
 </dict>
 </plist>
 EOF
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 
-# Hardened runtime blocks DYLD_INSERT_LIBRARIES-style code injection, which matters because
-# this app holds the Accessibility permission. Set SIGN_IDENTITY to a "Developer ID Application: ..."
-# identity (and notarize) for builds you distribute; the default "-" is an ad-hoc local signature.
+# Sign bundle inside-out per Sparkle 2 requirements (avoiding deprecated --deep signing).
+# Ad-hoc (-) by default for open-source releases; enables Hardened Runtime + timestamp automatically
+# when a "Developer ID Application: ..." SIGN_IDENTITY is supplied.
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-echo "Signing $APP_BUNDLE (identity: $SIGN_IDENTITY, hardened runtime)..."
-if [[ "$SIGN_IDENTITY" == "-" ]]; then
-    codesign --force --options runtime --sign - "$APP_BUNDLE"
-else
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+echo "Signing $APP_BUNDLE (identity: $SIGN_IDENTITY)..."
+CODESIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    CODESIGN_FLAGS+=(--options runtime --timestamp)
 fi
+
+SPARKLE_DEST="$FRAMEWORKS_DIR/Sparkle.framework"
+SPARKLE_VER="$SPARKLE_DEST/Versions/B"
+for component in \
+    "$SPARKLE_VER/XPCServices/Installer.xpc" \
+    "$SPARKLE_VER/XPCServices/Downloader.xpc" \
+    "$SPARKLE_VER/Autoupdate" \
+    "$SPARKLE_VER/Updater.app" \
+    "$SPARKLE_DEST" \
+    "$APP_BUNDLE"
+do
+    if [[ -e "$component" ]]; then
+        codesign "${CODESIGN_FLAGS[@]}" "$component"
+    fi
+done
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Done! Built: $APP_BUNDLE (v$VERSION)"

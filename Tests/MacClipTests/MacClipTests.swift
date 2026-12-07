@@ -771,4 +771,31 @@ struct MacClipTests {
         let diskImages = try FileManager.default.contentsOfDirectory(atPath: f.store.imagesDirectory.path)
         #expect(diskImages.isEmpty)
     }
+
+    @Test func updaterConfigurationValidation() {
+        let appURL = URL(fileURLWithPath: "/Applications/Clipboard History.app")
+        let devURL = URL(fileURLWithPath: "/tmp/MacClip")
+        let validInfo: [String: Any] = [
+            "SUFeedURL": "https://github.com/dennidcn/MacClip/releases/latest/download/appcast.xml",
+            "SUPublicEDKey": "9hD4EcGLAXCDnRrKPnfXlAFu70haR0uYP+w+G/GmIMQ="
+        ]
+
+        #expect(UpdaterManager.hasValidConfiguration(bundleURL: appURL, infoDictionary: validInfo))
+        #expect(!UpdaterManager.hasValidConfiguration(bundleURL: devURL, infoDictionary: validInfo))
+        #expect(!UpdaterManager.hasValidConfiguration(bundleURL: appURL, infoDictionary: [
+            "SUFeedURL": "http://example.com/appcast.xml",
+            "SUPublicEDKey": "9hD4EcGLAXCDnRrKPnfXlAFu70haR0uYP+w+G/GmIMQ="
+        ]))
+        #expect(!UpdaterManager.hasValidConfiguration(bundleURL: appURL, infoDictionary: [
+            "SUFeedURL": "https://github.com/dennidcn/MacClip/releases/latest/download/appcast.xml",
+            "SUPublicEDKey": "__PLACEHOLDER__"
+        ]))
+        #expect(!UpdaterManager.hasValidConfiguration(bundleURL: appURL, infoDictionary: nil))
+    }
+
+    @Test func updaterManagerDisabledOutsideAppBundle() {
+        let manager = UpdaterManager()
+        #expect(!manager.isAvailable)
+        #expect(!manager.canCheckForUpdates)
+    }
 }

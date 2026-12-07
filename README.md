@@ -11,17 +11,17 @@ A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboa
 
 ## Download & Install (macOS 14+)
 
-1. Download **`Clipboard-History-1.1.0.dmg`** from the latest GitHub Release.
+1. Download **`Clipboard-History-1.2.0.dmg`** from the [latest GitHub Release](https://github.com/dennidcn/MacClip/releases/latest).
 2. Double-click the `.dmg` and drag **Clipboard History.app** into **Applications**.
 3. Open **Clipboard History** from Applications (it lives in your menu bar — no Dock icon).
 4. *(Optional, one-time for instant auto-paste)*: Open **System Settings → Privacy & Security → Accessibility** and enable **Clipboard History** (or click **Enable** in the popup banner). Without Accessibility permission, selecting an item still copies it cleanly to your clipboard.
 
 > **Verify download (optional):**
 > ```bash
-> shasum -a 256 -c Clipboard-History-1.1.0.dmg.sha256
+> shasum -a 256 -c Clipboard-History-1.2.0.dmg.sha256
 > ```
 >
-> **Note for ad-hoc / unnotarized builds:** If macOS blocks opening an unsigned release on first launch, right-click **Clipboard History.app** → **Open** (or allow it in **System Settings → Privacy & Security**).
+> **Note for ad-hoc / unnotarized builds:** If macOS blocks opening an unsigned release on first launch, right-click **Clipboard History.app** → **Open** (or allow it in **System Settings → Privacy & Security**). Future updates delivered via Sparkle are cryptographically verified against MacClip's EdDSA release key.
 
 ## Features
 - **Global Shortcut (default `⇧⌘C`)**:
@@ -38,6 +38,8 @@ A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboa
   - Captures text, rich text, URLs, `#hex` color swatches, images/screenshots (with async thumbnails and lazy TIFF pasteboard promises), and copied Finder files. Very large copies are skipped (text over 5 MB, images over 30 MB or 40 megapixels).
   - Skips copies that the source app marks as concealed or transient using the [nspasteboard.org](http://nspasteboard.org) convention (e.g. 1Password). Password managers that don't set these markers will still be captured.
   - Instant live search bar + filter tabs (**All**, **Pinned**, **Text**, **Images**).
+- **Automatic Updates (Sparkle 2)**:
+  - EdDSA-signed updates delivered directly from GitHub Releases (`appcast.xml`). Check manually anytime via **Check for Updates…** in the menu bar or **Settings → Updates**, or toggle automatic background checks.
 
 ### Instant Search & Filter Tabs
 
@@ -67,16 +69,26 @@ open "build/Clipboard History.app"
 
 Build the drag-to-Applications `.dmg` installer and `.sha256` checksum:
 ```bash
-VERSION=1.1.0 ./scripts/build_dmg.sh
+VERSION=1.2.0 BUILD_NUMBER=3 ./scripts/build_dmg.sh
 ```
 This outputs:
 - `build/Clipboard History.app`
-- `build/Clipboard-History-1.1.0.dmg`
-- `build/Clipboard-History-1.1.0.dmg.sha256`
+- `build/Clipboard-History-1.2.0.dmg`
+- `build/Clipboard-History-1.2.0.dmg.sha256`
 
-To build a universal (Apple Silicon + Intel) signed & notarized release DMG for public distribution:
+### Releasing with Sparkle 2 Updates
+
+The release public key (`SUPublicEDKey`) is configured in `scripts/build_app.sh` (matching the private key in your macOS Keychain under the `macclip` account, generated via `.build/artifacts/sparkle/Sparkle/bin/generate_keys --account macclip`).
+
+To build a universal (Apple Silicon + Intel) DMG, sign the Sparkle `appcast.xml`, and publish a GitHub Release:
 ```bash
-VERSION=1.1.0 \
+./scripts/release.sh --version 1.2.0 --build 3 --publish
+```
+
+To build a universal signed & notarized release DMG with an Apple Developer ID certificate:
+```bash
+VERSION=1.2.0 \
+BUILD_NUMBER=3 \
 UNIVERSAL=1 \
 BUNDLE_ID="io.github.yourname.macclip" \
 SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -87,7 +99,7 @@ NOTARY_PROFILE="your-notarytool-profile" \
 Running `swift test` requires a full Xcode install; the Command Line Tools alone don't include the `swift-testing` macros.
 
 ## Privacy & Storage
-- History is stored locally in `~/Library/Application Support/MacClip/` (`history.json` plus an `images/` folder). Nothing is sent over the network.
+- Clipboard history is stored locally in `~/Library/Application Support/MacClip/` (`history.json` plus an `images/` folder) and is never sent over the network. The only network request MacClip makes is an optional Sparkle 2 update check against GitHub Releases (`appcast.xml`), which can be disabled in **Settings → Updates**.
 - The folder (`0700`) and files (`0600`, written atomically without following symlinks) are readable only by your user account and excluded from Time Machine backups.
 - **Optional Encrypted Vault (AES-256-GCM)**: Enable passphrase-protected encryption in Settings to encrypt `history.json` and saved images on disk (PBKDF2-HMAC-SHA256, 600,000 iterations, with optional auto-lock on sleep). Without encryption enabled, saved files are stored in plaintext.
 - **Optional Memory-Only Mode**: Enable *Keep unpinned history in memory only* in Settings so transient unpinned clips and screenshots stay strictly in RAM and never touch disk (only pinned items are saved).

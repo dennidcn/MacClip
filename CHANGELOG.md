@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+### Updates & Release Pipeline
+- **Automatic Updates (Sparkle 2)**: Integrated Sparkle 2 with EdDSA-signed GitHub Releases updates (`appcast.xml`).
+- **Menu Bar & Settings Controls**: Added **Check for Updates…** to the menu bar menu and an **Updates** section in Settings with an **Automatically check for updates** toggle and version indicator.
+- **Release Packaging**: Updated `scripts/build_app.sh` to embed and inside-out sign `Sparkle.framework`, and added `scripts/release.sh` to build universal DMGs, generate EdDSA-signed `appcast.xml` feeds, and publish GitHub Releases.
+
 ## 1.1.0
 
 ### Security & Privacy

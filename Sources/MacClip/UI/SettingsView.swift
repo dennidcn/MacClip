@@ -124,6 +124,7 @@ public struct SettingsView: View {
     @ObservedObject public var settings: AppSettings
     @ObservedObject public var store: ClipboardStore
     @ObservedObject public var uiState: SettingsViewModel
+    @ObservedObject public var updater: UpdaterManager
     /// Registers the shortcut and saves it on success; returns false if the system refused it.
     public let onHotkeyChanged: (HotkeyConfig) -> Bool
 
@@ -131,11 +132,13 @@ public struct SettingsView: View {
         settings: AppSettings,
         store: ClipboardStore,
         uiState: SettingsViewModel,
+        updater: UpdaterManager,
         onHotkeyChanged: @escaping (HotkeyConfig) -> Bool
     ) {
         self.settings = settings
         self.store = store
         self.uiState = uiState
+        self.updater = updater
         self.onHotkeyChanged = onHotkeyChanged
     }
 
@@ -375,6 +378,23 @@ public struct SettingsView: View {
                         .foregroundStyle(.orange)
                 }
             }
+
+            Section("Updates") {
+                if updater.isAvailable {
+                    Toggle("Automatically check for updates", isOn: Binding(
+                        get: { updater.automaticallyChecksForUpdates },
+                        set: { updater.automaticallyChecksForUpdates = $0 }
+                    ))
+                }
+
+                LabeledContent("Clipboard History \(appVersion)") {
+                    Button("Check for Updates…") {
+                        updater.checkForUpdates()
+                    }
+                    .controlSize(.small)
+                    .disabled(updater.isAvailable && !updater.canCheckForUpdates)
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 580)
@@ -387,6 +407,10 @@ public struct SettingsView: View {
         .sheet(item: $uiState.vaultSheet, onDismiss: uiState.clearVaultSheetFields) { mode in
             vaultSheetContent(for: mode)
         }
+    }
+
+    private var appVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.2.0"
     }
 
     private var vaultStatusText: String {

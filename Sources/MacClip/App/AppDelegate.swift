@@ -9,6 +9,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private lazy var store = ClipboardStore(settings: settings)
     private lazy var monitor = ClipboardMonitor(store: store, settings: settings)
     private lazy var pasteService = PasteService(store: store, monitor: monitor, settings: settings)
+    private lazy var updater = UpdaterManager()
     private var popupController: ClipboardPopupController?
     private var settingsWindow: NSWindow?
     private var settingsWindowObservers: [NSObjectProtocol] = []
@@ -20,6 +21,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenuBar()
         setupPopupController()
+        _ = updater
         // Older versions allowed shortcuts that block typing or system commands; reset those.
         if settings.hotkey.validationMessage != nil {
             settings.hotkey = .defaultClipboard
@@ -156,6 +158,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updateItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdates),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(
@@ -227,6 +237,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         store.clearUnpinned()
     }
 
+    @objc private func checkForUpdates() {
+        popupController?.hide(restoreFocus: false)
+        updater.checkForUpdates()
+    }
+
     @objc public func openSettings() {
         settingsViewModel.refreshStatus()
         if let window = settingsWindow {
@@ -239,6 +254,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settings: settings,
             store: store,
             uiState: settingsViewModel,
+            updater: updater,
             onHotkeyChanged: { [weak self] newConfig in
                 self?.changeGlobalHotkey(to: newConfig) ?? false
             }
