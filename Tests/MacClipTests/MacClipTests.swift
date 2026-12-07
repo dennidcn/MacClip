@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import Carbon
 import AppKit
+import UniformTypeIdentifiers
 @testable import MacClipCore
 
 @MainActor
@@ -338,5 +339,214 @@ struct MacClipTests {
         let oldest = f.store.addText("oldest", now: t1)!
 
         #expect(f.store.items.map(\.id) == [newest.id, middle.id, oldest.id])
+    }
+
+    // MARK: - Security Hardening Regression Tests
+
+    @Test func ignoredAppBundleIDMatching() {
+        #expect(ClipboardMonitor.shouldIgnoreApp(bundleID: "com.apple.Passwords", ignoreConcealed: true))
+        #expect(ClipboardMonitor.shouldIgnoreApp(bundleID: "com.apple.keychainaccess", ignoreConcealed: true))
+        #expect(ClipboardMonitor.shouldIgnoreApp(bundleID: "com.bitwarden.desktop", ignoreConcealed: true))
+        #expect(ClipboardMonitor.shouldIgnoreApp(bundleID: "org.keepassxc.keepassxc", ignoreConcealed: true))
+        #expect(!ClipboardMonitor.shouldIgnoreApp(bundleID: "com.apple.Notes", ignoreConcealed: true))
+        // Default password-manager exclusion follows ignoreConcealed; custom exclusions always apply.
+        #expect(!ClipboardMonitor.shouldIgnoreApp(bundleID: "com.bitwarden.desktop", ignoreConcealed: false))
+        #expect(ClipboardMonitor.shouldIgnoreApp(
+            bundleID: "com.example.SecretApp",
+            ignoreConcealed: false,
+            customIgnoredBundleIDs: ["com.example.secretapp"]
+        ))
+    }
+
+    @Test func multiItemPasteboardConcealedTypeDetection() {
+        let pb = NSPasteboard(name: NSPasteboard.Name("MacClipTests-\(UUID().uuidString)"))
+        pb.clearContents()
+
+        let normalItem = NSPasteboardItem()
+        normalItem.setString("benign", forType: .string)
+
+        let concealedItem = NSPasteboardItem()
+        concealedItem.setString("s3cr3t", forType: .string)
+        concealedItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+
+        pb.writeObjects([normalItem, concealedItem])
+        #expect(ClipboardMonitor.pasteboardContainsConcealedType(pb))
+    }
+
+    @Test func pinnedItemRTFCannotBePoisonedByDeduplication() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let pinned = f.store.addText("safe command", rtfData: nil)!
+        f.store.togglePin(id: pinned.id)
+
+        let maliciousRTF = Data("{\\rtf1 evil payload}".utf8)
+        let afterDedupe = f.store.addText("safe command", rtfData: maliciousRTF)!
+        #expect(afterDedupe.id == pinned.id)
+        #expect(afterDedupe.isPinned)
+        #expect(afterDedupe.rtfData == nil)
+
+        // Unpinned items still update their RTF payload to match the latest copy.
+        let unpinned = f.store.addText("ordinary note", rtfData: nil)!
+        let updated = f.store.addText("ordinary note", rtfData: maliciousRTF)!
+        #expect(updated.id == unpinned.id)
+        #expect(updated.rtfData == maliciousRTF)
+    }
+
+    @Test func pasteGuardRejectsStalePasteboardChangeCount() {
+        #expect(PasteService.shouldSynthesizePaste(
+            frontmostPID: 42,
+            targetPID: 42,
+            currentChangeCount: 10,
+            expectedChangeCount: 10
+        ))
+        #expect(!PasteService.shouldSynthesizePaste(
+            frontmostPID: 42,
+            targetPID: 42,
+            currentChangeCount: 11,
+            expectedChangeCount: 10
+        ))
+        #expect(!PasteService.shouldSynthesizePaste(
+            frontmostPID: 99,
+            targetPID: 42,
+            currentChangeCount: 10,
+            expectedChangeCount: 10
+        ))
+    }
+
+    @Test func clearAllWipesCorruptHistoryAndOrphanImagesImmediately() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let orphanImg = f.store.imagesDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: orphanImg)
+        let corruptHistory = f.dir.appendingPathComponent("history.corrupt-20260101-000000-deadbeef.json")
+        try Data("secret".utf8).write(to: corruptHistory)
+
+        let genBefore = f.store.clearGeneration
+        // Even when `items` is empty, Clear Everything must sweep orphan images & corrupt backups immediately.
+        f.store.clearAllIncludingPinned()
+
+        #expect(f.store.clearGeneration > genBefore)
+        #expect(!FileManager.default.fileExists(atPath: orphanImg.path))
+        #expect(!FileManager.default.fileExists(atPath: corruptHistory.path))
+    }
+
+    @Test func lazyImageProviderRevokesOnItemDelete() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+        let pngData = rep.representation(using: .png, properties: [:])!
+
+        let imgItem = f.store.addImage(pngData: pngData, width: 4, height: 4)!
+        let pb = NSPasteboard(name: NSPasteboard.Name("MacClipTests-\(UUID().uuidString)"))
+        let monitor = ClipboardMonitor(pasteboard: pb, store: f.store, settings: f.settings)
+        let pasteService = PasteService(pasteboard: pb, store: f.store, monitor: monitor, settings: f.settings)
+
+        #expect(pasteService.writeItemToPasteboard(imgItem, asPlainText: false))
+        #expect(pb.data(forType: .png) == pngData)
+        // Deleting the item must revoke the lazy provider so it stops serving TIFF data.
+        f.store.delete(id: imgItem.id)
+        let tiffData = pb.data(forType: .tiff)
+        #expect(tiffData == nil || tiffData?.isEmpty == true)
+    }
+
+    @Test func imageFormatValidationRejectsMismatchedContainer() {
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+        let pngData = rep.representation(using: .png, properties: [:])!
+        let tiffData = rep.tiffRepresentation!
+
+        #expect(ClipboardMonitor.acceptableImageSize(pngData, expectedType: .png) != nil)
+        #expect(ClipboardMonitor.acceptableImageSize(tiffData, expectedType: .tiff) != nil)
+        #expect(ClipboardMonitor.acceptableImageSize(tiffData, expectedType: .png) == nil)
+        #expect(ClipboardMonitor.acceptableImageSize(pngData, expectedType: .tiff) == nil)
+    }
+
+    @Test func symlinkHistoryAndImageFilesAreNotFollowed() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        // Create a valid PNG outside storageDirectory and symlink it inside images/.
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+        let pngData = rep.representation(using: .png, properties: [:])!
+
+        let outsidePNG = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macclip-outside-\(UUID().uuidString).png")
+        try pngData.write(to: outsidePNG)
+        defer { try? FileManager.default.removeItem(at: outsidePNG) }
+
+        let symlinkName = "\(UUID().uuidString).png"
+        let symlinkURL = f.store.imagesDirectory.appendingPathComponent(symlinkName)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: outsidePNG)
+
+        #expect(ClipboardStore.readFileNoFollow(at: symlinkURL, maxBytes: ClipboardMonitor.maxImageBytes) == nil)
+
+        // Symlinked history.json must not be read on load.
+        let outsideHistory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macclip-history-\(UUID().uuidString).json")
+        let validJSON = """
+        [{"id":"\(UUID().uuidString)","kind":"text","text":"leaked","contentHash":"abc",
+          "createdAt":"2026-01-01T00:00:00Z","lastCopiedAt":"2026-01-01T00:00:00Z","isPinned":false}]
+        """
+        try Data(validJSON.utf8).write(to: outsideHistory)
+        defer { try? FileManager.default.removeItem(at: outsideHistory) }
+
+        let historyLink = f.dir.appendingPathComponent("history.json")
+        try? FileManager.default.removeItem(at: historyLink)
+        try FileManager.default.createSymbolicLink(at: historyLink, withDestinationURL: outsideHistory)
+
+        let reloaded = ClipboardStore(storageDirectory: f.dir, settings: f.settings)
+        #expect(reloaded.items.isEmpty)
+    }
+
+    @Test func fileListHashDistinguishesNewlineInFilename() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let singleWithNewline = f.store.addFiles(["/tmp/a\n/tmp/b"])!
+        let twoFiles = f.store.addFiles(["/tmp/a", "/tmp/b"])!
+
+        #expect(f.store.items.count == 2)
+        #expect(singleWithNewline.contentHash != twoFiles.contentHash)
+    }
+
+    @Test func screenCaptureProtectionDefaultsEnabledAndHistoryCountClamped() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        #expect(f.settings.hideFromScreenCapture)
+
+        let defaults = UserDefaults(suiteName: f.suite)!
+        defaults.set(999_999, forKey: "macclip.maxHistoryCount")
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.maxHistoryCount == AppSettings.maxHistoryCountLimit)
     }
 }

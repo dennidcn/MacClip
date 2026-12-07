@@ -225,6 +225,7 @@ public struct SettingsView: View {
                 }
 
                 Toggle("Ignore password managers & concealed copies", isOn: $settings.ignoreConcealed)
+                Toggle("Hide popup from screen sharing & screenshots", isOn: $settings.hideFromScreenCapture)
 
                 HStack {
                     Text("Stored items: \(store.items.count) (\(store.pinnedCount) pinned)")
@@ -255,7 +256,7 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 470)
+        .frame(width: 500, height: 500)
         .onAppear {
             uiState.refreshStatus()
         }

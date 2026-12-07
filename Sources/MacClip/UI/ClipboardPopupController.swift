@@ -257,6 +257,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     private var isPositioningProgrammatically = false
     private var pendingOriginSave: DispatchWorkItem?
     private var pendingOriginValue: CGPoint?
+    private var cancellables = Set<AnyCancellable>()
 
     private let panelSize = NSSize(width: 392, height: 520)
 
@@ -278,6 +279,12 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         self.onOpenSettings = onOpenSettings
         self.viewModel = ClipboardPopupViewModel(store: store)
         super.init()
+
+        self.settings.$hideFromScreenCapture
+            .sink { [weak self] hide in
+                self?.panel?.sharingType = hide ? .none : .readOnly
+            }
+            .store(in: &cancellables)
     }
 
     public var isVisible: Bool {
@@ -310,6 +317,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         ensurePanel()
 
         guard let panel else { return }
+        panel.sharingType = settings.hideFromScreenCapture ? .none : .readOnly
         positionPanel(panel)
         installKeyMonitor()
 
@@ -375,6 +383,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         p.isMovable = true
         p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.sharingType = settings.hideFromScreenCapture ? .none : .readOnly
         p.hidesOnDeactivate = false
         p.delegate = self
 

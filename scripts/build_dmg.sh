@@ -9,6 +9,15 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 SKIP_APP_BUILD="${SKIP_APP_BUILD:-0}"
 
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-[A-Za-z0-9.]+)?$ ]]; then
+    echo "Error: Invalid VERSION '$VERSION' (expected semver like 1.0.0)." >&2
+    exit 1
+fi
+if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+    echo "Error: Invalid BUILD_NUMBER '$BUILD_NUMBER' (expected positive integer)." >&2
+    exit 1
+fi
+
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 DMG_NAME="Clipboard-History-${VERSION}.dmg"
@@ -24,6 +33,8 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
     echo "Error: App bundle not found at $APP_BUNDLE"
     exit 1
 fi
+
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/macclip-dmg.XXXXXX")"
 RW_DMG="$STAGING_DIR/temp.dmg"
@@ -82,6 +93,7 @@ hdiutil convert "$RW_DMG" \
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     echo "Signing DMG with $SIGN_IDENTITY..."
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+    codesign --verify --strict "$DMG_PATH"
 fi
 
 # Optionally notarize and staple if a notarytool keychain profile is configured.

@@ -3,11 +3,16 @@ import AppKit
 import Combine
 import CryptoKit
 import ImageIO
+import UniformTypeIdentifiers
 import os
 
 @MainActor
 public final class ClipboardStore: ObservableObject {
     @Published public private(set) var items: [ClipboardItem] = []
+
+    /// Incremented on every destructive deletion/clear so in-flight async captures (e.g. TIFF conversion)
+    /// started before the clear cannot resurrect cleared items.
+    public private(set) var clearGeneration: UInt64 = 0
 
     public let storageDirectory: URL
     public let imagesDirectory: URL
@@ -40,6 +45,56 @@ public final class ClipboardStore: ObservableObject {
 
     private nonisolated static let directoryPermissions: Int = 0o700
     private nonisolated static let filePermissions: Int = 0o600
+    public nonisolated static let maxHistoryFileBytes: Int = 128 * 1024 * 1024
+
+    private nonisolated static func isSymlink(atPath path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    /// Reads a regular file without following symlinks and enforces an upper byte limit before allocation.
+    public nonisolated static func readFileNoFollow(at url: URL, maxBytes: Int) -> Data? {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            return nil
+        }
+
+        let expectedSize = Int(st.st_size)
+        if expectedSize == 0 {
+            return Data()
+        }
+
+        var result = Data()
+        result.reserveCapacity(expectedSize)
+        var buffer = [UInt8](repeating: 0, count: min(expectedSize, 64 * 1024))
+        var totalRead = 0
+
+        while true {
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> ssize_t in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return read(fd, base, rawBuf.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 {
+                break
+            }
+            totalRead += n
+            guard totalRead <= maxBytes else { return nil }
+            result.append(buffer, count: n)
+        }
+        return result
+    }
 
     public init(storageDirectory: URL? = nil, settings: AppSettings? = nil) {
         self.settings = settings ?? .shared
@@ -75,30 +130,40 @@ public final class ClipboardStore: ObservableObject {
     /// Ensures the directories themselves are private (0700) and excluded from Time Machine synchronously.
     private func hardenDirectoriesSync() {
         for dir in [storageDirectory, imagesDirectory] {
+            guard !Self.isSymlink(atPath: dir.path) else { continue }
             let current = (try? fileManager.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int)
             if current != Self.directoryPermissions {
                 try? fileManager.setAttributes([.posixPermissions: Self.directoryPermissions], ofItemAtPath: dir.path)
             }
         }
 
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var dir = storageDirectory
-        try? dir.setResourceValues(values)
+        if !Self.isSymlink(atPath: storageDirectory.path) {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var dir = storageDirectory
+            try? dir.setResourceValues(values)
+        }
     }
 
     /// Tightens permissions on existing files written by older versions off the main thread.
     private func hardenExistingFilesAsync() {
+        let storageDir = storageDirectory
         let historyURL = historyFileURL
         let imagesDir = imagesDirectory
         let targetPermissions = Self.filePermissions
         writeQueue.async {
             let fm = FileManager.default
             var existingFiles = [historyURL]
+            if let rootEntries = try? fm.contentsOfDirectory(at: storageDir, includingPropertiesForKeys: nil) {
+                for entry in rootEntries where entry.lastPathComponent.hasPrefix("history.corrupt-") {
+                    existingFiles.append(entry)
+                }
+            }
             if let images = try? fm.contentsOfDirectory(at: imagesDir, includingPropertiesForKeys: nil) {
                 existingFiles.append(contentsOf: images)
             }
             for file in existingFiles where fm.fileExists(atPath: file.path) {
+                guard !Self.isSymlink(atPath: file.path) else { continue }
                 let current = (try? fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int)
                 if current != targetPermissions {
                     try? fm.setAttributes([.posixPermissions: targetPermissions], ofItemAtPath: file.path)
@@ -218,7 +283,9 @@ public final class ClipboardStore: ObservableObject {
         if let idx = items.firstIndex(where: { $0.contentHash == hash }) {
             var existing = items.remove(at: idx)
             existing.lastCopiedAt = max(existing.lastCopiedAt, now)
-            if rtfData != nil {
+            // Never overwrite RTF payload on pinned items during deduplication so untrusted copies
+            // with matching plain text cannot poison a pinned snippet's rich-text payload.
+            if !existing.isPinned {
                 existing.rtfData = rtfData
             }
             if let app = sourceAppName { existing.sourceAppName = app }
@@ -341,26 +408,44 @@ public final class ClipboardStore: ObservableObject {
 
     public func delete(id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        clearGeneration &+= 1
         let removed = items.remove(at: idx)
         removeImageFileSynchronouslyIfUnused(removed)
-        save()
+        writeSnapshot(synchronously: false)
     }
 
     /// Clears all unpinned items while keeping pinned items intact (matches Windows Clipboard).
     public func clearUnpinned() {
+        clearGeneration &+= 1
         let removed = items.filter { !$0.isPinned }
         guard !removed.isEmpty else { return }
         items.removeAll { !$0.isPinned }
         removeImageFilesInBackgroundIfUnused(removed)
-        save()
+        writeSnapshot(synchronously: false)
     }
 
+    /// Wipes all items (including pinned), all image files on disk, and any quarantined corrupt history files immediately.
     public func clearAllIncludingPinned() {
-        guard !items.isEmpty else { return }
-        let removed = items
+        clearGeneration &+= 1
         items.removeAll()
-        removeImageFilesInBackgroundIfUnused(removed)
-        save()
+        thumbnailCache.removeAllObjects()
+
+        let storageDir = storageDirectory
+        let imagesDir = imagesDirectory
+        writeQueue.sync {
+            let fm = FileManager.default
+            if let imageFiles = try? fm.contentsOfDirectory(at: imagesDir, includingPropertiesForKeys: nil) {
+                for url in imageFiles {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            if let rootFiles = try? fm.contentsOfDirectory(at: storageDir, includingPropertiesForKeys: nil) {
+                for url in rootFiles where url.lastPathComponent.hasPrefix("history.corrupt-") {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+        writeSnapshot(synchronously: true)
     }
 
     public func bumpToTop(id: UUID, now: Date = Date()) {
@@ -468,8 +553,11 @@ public final class ClipboardStore: ObservableObject {
     }
 
     private nonisolated static func decodeThumbnail(fromURL url: URL, maxPixelSize: Int) -> (CGImage, Int)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return decodeThumbnail(from: source, maxPixelSize: maxPixelSize)
+        guard let data = readFileNoFollow(at: url, maxBytes: ClipboardMonitor.maxImageBytes),
+              ClipboardMonitor.acceptableImageSize(data, expectedType: .png) != nil else {
+            return nil
+        }
+        return decodeThumbnail(fromData: data, maxPixelSize: maxPixelSize)
     }
 
     private nonisolated static func decodeThumbnail(fromData data: Data, maxPixelSize: Int) -> (CGImage, Int)? {
@@ -517,7 +605,7 @@ public final class ClipboardStore: ObservableObject {
     }
 
     public func trimToLimit() {
-        let limit = max(10, settings.maxHistoryCount)
+        let limit = min(max(AppSettings.minHistoryCount, settings.maxHistoryCount), AppSettings.maxHistoryCountLimit)
         var unpinnedSeen = 0
         var kept: [ClipboardItem] = []
         kept.reserveCapacity(items.count)
@@ -638,7 +726,15 @@ public final class ClipboardStore: ObservableObject {
     }
 
     public func load() {
-        guard let data = try? Data(contentsOf: historyFileURL) else {
+        guard !Self.isSymlink(atPath: historyFileURL.path) else {
+            items = []
+            return
+        }
+        guard fileManager.fileExists(atPath: historyFileURL.path) else {
+            items = []
+            return
+        }
+        guard let data = Self.readFileNoFollow(at: historyFileURL, maxBytes: Self.maxHistoryFileBytes) else {
             items = []
             return
         }
@@ -673,6 +769,9 @@ public final class ClipboardStore: ObservableObject {
             isDirectory: false
         )
         try? fileManager.moveItem(at: historyFileURL, to: backupURL)
+        if !Self.isSymlink(atPath: backupURL.path) {
+            try? fileManager.setAttributes([.posixPermissions: Self.filePermissions], ofItemAtPath: backupURL.path)
+        }
     }
 
     private func pruneOrphanImages() {
@@ -732,10 +831,10 @@ public final class ClipboardStore: ObservableObject {
         prefix.withUTF8Buffer { buf in
             hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
         }
-        let newline: UInt8 = 0x0A
+        let nul: UInt8 = 0x00
         for (index, path) in files.enumerated() {
             if index > 0 {
-                withUnsafeBytes(of: newline) { hasher.update(bufferPointer: $0) }
+                withUnsafeBytes(of: nul) { hasher.update(bufferPointer: $0) }
             }
             hashStringUTF8(path, into: &hasher)
         }
