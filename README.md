@@ -21,7 +21,12 @@ A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboa
 > shasum -a 256 -c Clipboard-History-1.2.0.dmg.sha256
 > ```
 >
-> **Note for ad-hoc / unnotarized builds:** If macOS blocks opening an unsigned release on first launch, right-click **Clipboard History.app** → **Open** (or allow it in **System Settings → Privacy & Security**). Future updates delivered via Sparkle are cryptographically verified against MacClip's EdDSA release key.
+> **“Apple could not verify ‘Clipboard History’ is free of malware…”?**
+> Public builds are ad-hoc signed without Apple notarization. After dragging **Clipboard History.app** into **Applications**, clear the macOS quarantine attribute in Terminal:
+> ```bash
+> xattr -dr com.apple.quarantine "/Applications/Clipboard History.app"
+> ```
+> Alternatively, open **System Settings → Privacy & Security** and click **Open Anyway**. Future updates delivered via Sparkle are cryptographically verified against MacClip's EdDSA release key.
 
 ## Features
 - **Global Shortcut (default `⇧⌘C`)**:

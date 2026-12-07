@@ -124,7 +124,21 @@ if [[ "$PUBLISH" == true ]]; then
     if [[ -n "$NOTES_FILE" ]]; then
         ARGS+=("--notes-file" "$NOTES_FILE")
     else
-        ARGS+=("--generate-notes")
+        DEFAULT_NOTES="$(cat <<NOTES_EOF
+### First-Launch Note (Unnotarized Build)
+If macOS shows *"Apple could not verify 'Clipboard History' is free of malware..."*, drag **Clipboard History.app** to **Applications** and run:
+\`\`\`bash
+xattr -dr com.apple.quarantine "/Applications/Clipboard History.app"
+\`\`\`
+*(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*
+
+### Verify Download (Optional)
+\`\`\`bash
+shasum -a 256 -c ${DMG_NAME}.sha256
+\`\`\`
+NOTES_EOF
+)"
+        ARGS+=("--notes" "$DEFAULT_NOTES" "--generate-notes")
     fi
     gh "${ARGS[@]}"
 fi
