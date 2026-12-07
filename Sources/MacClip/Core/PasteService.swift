@@ -11,6 +11,8 @@ public enum PasteOutcome: Equatable, Sendable {
     case pasted
     case copiedOnly
     case copiedNeedsAccessibility
+    /// Multi-line/newline text targeted at a terminal app was copied only (no synthetic ⌘V) to prevent unintended execution.
+    case copiedTerminalGuard
     /// The item's underlying data (an image file, or every copied file) no longer exists; nothing was written.
     case itemUnavailable
 }
@@ -67,6 +69,35 @@ private final class LazyImageTIFFProvider: NSObject, NSPasteboardItemDataProvide
 
 @MainActor
 public final class PasteService {
+    /// Known terminal emulator bundle IDs (lowercased) protected against accidental multi-line auto-paste execution.
+    public static let terminalBundleIDs: Set<String> = [
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "com.panic.prompt3",
+        "org.tabby",
+        "com.raphaelamorim.rio"
+    ]
+
+    public static func shouldGuardTerminalAutoPaste(
+        item: ClipboardItem,
+        targetBundleID: String?,
+        protectTerminals: Bool
+    ) -> Bool {
+        guard protectTerminals,
+              item.kind == .text,
+              item.containsNewline,
+              let bid = targetBundleID, !bid.isEmpty else {
+            return false
+        }
+        return terminalBundleIDs.contains(bid.lowercased())
+    }
+
     private let pasteboard: NSPasteboard
     private let store: ClipboardStore
     private let monitor: ClipboardMonitor
@@ -189,6 +220,14 @@ public final class PasteService {
             return .copiedOnly
         }
 
+        if Self.shouldGuardTerminalAutoPaste(
+            item: item,
+            targetBundleID: validTarget.bundleIdentifier,
+            protectTerminals: settings.protectTerminalAutoPaste
+        ) {
+            return .copiedTerminalGuard
+        }
+
         guard Self.isAccessibilityTrusted() else {
             return .copiedNeedsAccessibility
         }
@@ -307,8 +346,7 @@ public final class PasteService {
             pasteboard.writeObjects([pbItem])
 
         case .image:
-            guard let url = store.imageURL(for: item),
-                  let pngData = ClipboardStore.readFileNoFollow(at: url, maxBytes: ClipboardMonitor.maxImageBytes),
+            guard let pngData = store.imageData(for: item),
                   ClipboardMonitor.acceptableImageSize(pngData, expectedType: .png) != nil else {
                 return false
             }

@@ -109,28 +109,35 @@ public struct ClipboardPopupView: View {
     public let onClose: () -> Void
 
     @FocusState private var searchFocused: Bool
+    @FocusState private var passphraseFocused: Bool
 
     public var body: some View {
         VStack(spacing: 0) {
             headerSection
-            searchBar
-            filterBar
 
-            if settings.autoPaste && !viewModel.accessibilityTrusted {
-                accessibilityBanner
+            if viewModel.isVaultLocked {
+                Divider().opacity(0.45)
+                vaultLockedView
+            } else {
+                searchBar
+                filterBar
+
+                if settings.autoPaste && !viewModel.accessibilityTrusted {
+                    accessibilityBanner
+                }
+
+                if let message = viewModel.statusBanner {
+                    statusBannerView(message)
+                }
+
+                Divider().opacity(0.45)
+
+                contentList
+
+                Divider().opacity(0.45)
+
+                footerBar
             }
-
-            if let message = viewModel.statusBanner {
-                statusBannerView(message)
-            }
-
-            Divider().opacity(0.45)
-
-            contentList
-
-            Divider().opacity(0.45)
-
-            footerBar
         }
         .frame(width: 392, height: 520)
         .background(
@@ -142,9 +149,102 @@ public struct ClipboardPopupView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
         .task(id: viewModel.focusRequest) {
+            viewModel.unlockPassphrase = ""
+            viewModel.confirmingVaultReset = false
             try? await Task.sleep(for: .milliseconds(50))
             guard !Task.isCancelled, viewModel.isPanelVisible else { return }
+            if viewModel.isVaultLocked {
+                passphraseFocused = true
+            } else {
+                searchFocused = true
+            }
+        }
+    }
+
+    private var vaultLockedView: some View {
+        VStack(spacing: 14) {
+            Spacer()
+
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 36, weight: .regular))
+                .foregroundStyle(.tint)
+
+            VStack(spacing: 4) {
+                Text("Clipboard History is Locked")
+                    .font(.system(size: 14.5, weight: .semibold))
+                Text("Enter your vault passphrase to unlock and resume recording.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+
+            HStack(spacing: 8) {
+                SecureField("Vault passphrase", text: $viewModel.unlockPassphrase)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5))
+                    .focused($passphraseFocused)
+                    .onSubmit {
+                        attemptUnlock()
+                    }
+
+                Button("Unlock") {
+                    attemptUnlock()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(viewModel.unlockPassphrase.isEmpty)
+            }
+            .padding(.horizontal, 28)
+
+            if let error = viewModel.unlockError {
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 24)
+            }
+
+            Spacer()
+
+            if viewModel.confirmingVaultReset {
+                VStack(spacing: 6) {
+                    Text("This permanently deletes all encrypted history and images.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button("Cancel") {
+                            viewModel.confirmingVaultReset = false
+                        }
+                        .controlSize(.small)
+                        Button("Wipe & Reset Vault", role: .destructive) {
+                            viewModel.unlockPassphrase = ""
+                            viewModel.confirmingVaultReset = false
+                            viewModel.store.resetEncryptedVaultAndWipeAll()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.bottom, 16)
+            } else {
+                Button("Forgot passphrase? Wipe & reset vault…") {
+                    viewModel.confirmingVaultReset = true
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 16)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func attemptUnlock() {
+        let entered = viewModel.unlockPassphrase
+        viewModel.unlockPassphrase = ""
+        if viewModel.unlockVault(passphrase: entered) {
             searchFocused = true
+        } else {
+            passphraseFocused = true
         }
     }
 
@@ -182,7 +282,7 @@ public struct ClipboardPopupView: View {
                 .contentShape(Rectangle())
                 .overlay(WindowDragArea())
 
-                if viewModel.unpinnedCount > 0 {
+                if !viewModel.isVaultLocked && viewModel.unpinnedCount > 0 {
                     Button {
                         viewModel.store.clearUnpinned()
                     } label: {
@@ -195,6 +295,20 @@ public struct ClipboardPopupView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Clear all unpinned items (pinned items are kept)")
+                }
+
+                if viewModel.store.isEncryptionEnabled && !viewModel.isVaultLocked {
+                    Button {
+                        viewModel.store.lockVault()
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Lock Encrypted Vault")
                 }
 
                 Button(action: onOpenSettings) {
@@ -653,12 +767,14 @@ private struct ClipboardCardRow: View {
 
             switch item.kind {
             case .text:
+                let trailingSuffix = metrics.hasTrailingNewline ? " · ↵" : ""
                 if metrics.lineCount > 1 {
-                    Text("\(metrics.lineCount) lines · \(metrics.characterCount) chars")
+                    Text("\(metrics.lineCount) lines · \(metrics.characterCount) chars\(trailingSuffix)")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary.opacity(0.8))
+                        .help(metrics.hasTrailingNewline ? "Contains a trailing newline" : "")
                 } else {
-                    Text("\(metrics.characterCount) chars")
+                    Text("\(metrics.characterCount) chars\(trailingSuffix)")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }

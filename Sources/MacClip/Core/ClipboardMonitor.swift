@@ -140,6 +140,8 @@ public final class ClipboardMonitor {
     }
 
     public func captureCurrentPasteboard() {
+        guard !store.isVaultLocked else { return }
+
         // Types and data are read in separate calls. If the pasteboard changes in between,
         // the concealed-type check no longer applies to the data we read, so drop this capture;
         // the next poll will pick up the new contents and re-check them.

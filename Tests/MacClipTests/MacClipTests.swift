@@ -549,4 +549,226 @@ struct MacClipTests {
         let reloaded = AppSettings(defaults: defaults)
         #expect(reloaded.maxHistoryCount == AppSettings.maxHistoryCountLimit)
     }
+
+    // MARK: - Phase 2 Architectural Security Tests
+
+    private func makeTestPNG() -> Data {
+        let ctx = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+        return rep.representation(using: .png, properties: [:])!
+    }
+
+    @Test func vaultCryptoRoundTripAndAADBinding() throws {
+        #expect(throws: VaultError.passphraseTooShort(minimum: VaultCrypto.minPassphraseLength)) {
+            _ = try VaultCrypto.createMetadata(passphrase: "short", iterations: 1_000)
+        }
+
+        let (meta, key) = try VaultCrypto.createMetadata(passphrase: "correct-horse-battery", iterations: 1_000)
+        #expect(throws: VaultError.wrongPassphrase) {
+            _ = try VaultCrypto.unlock(passphrase: "wrong-passphrase", metadata: meta)
+        }
+        let unlocked = try VaultCrypto.unlock(passphrase: "correct-horse-battery", metadata: meta)
+        #expect(unlocked == key)
+
+        let secret = Data("top-secret-clipboard-entry".utf8)
+        let aadA = VaultCrypto.imageAAD(for: "A.png")
+        let aadB = VaultCrypto.imageAAD(for: "B.png")
+        let sealed = try VaultCrypto.seal(secret, using: key, authenticating: aadA)
+        #expect(VaultCrypto.isEncryptedEnvelope(sealed))
+        #expect(try VaultCrypto.open(sealed, using: key, authenticating: aadA) == secret)
+
+        // Swapping ciphertext to another filename (different AAD) must fail authentication.
+        #expect(throws: Error.self) {
+            _ = try VaultCrypto.open(sealed, using: key, authenticating: aadB)
+        }
+    }
+
+    @Test func encryptedVaultFullLifecycleWithTextAndImages() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let secretText = "API_KEY=sk-test-super-secret-value"
+        let pngData = makeTestPNG()
+        _ = f.store.addText(secretText)!
+        let imgItem = f.store.addImage(pngData: pngData, width: 4, height: 4)!
+        f.store.flush()
+
+        try f.store.enableEncryption(passphrase: "strong-vault-passphrase", iterations: 1_000)
+        #expect(f.store.isEncryptionEnabled)
+        #expect(!f.store.isVaultLocked)
+
+        // Verify history.json and image file on disk are encrypted envelopes, not plaintext.
+        let diskHistory = try Data(contentsOf: f.dir.appendingPathComponent("history.json"))
+        #expect(VaultCrypto.isEncryptedEnvelope(diskHistory))
+        #expect(String(data: diskHistory, encoding: .utf8)?.contains(secretText) != true)
+
+        let diskImage = try Data(contentsOf: f.store.imageURL(for: imgItem)!)
+        #expect(VaultCrypto.isEncryptedEnvelope(diskImage))
+        #expect(diskImage != pngData)
+
+        let vaultAttrs = try FileManager.default.attributesOfItem(atPath: f.dir.appendingPathComponent("vault.json").path)
+        #expect((vaultAttrs[.posixPermissions] as? Int) == 0o600)
+
+        // Locking clears RAM and blocks new writes without touching encrypted disk history.
+        f.store.lockVault()
+        #expect(f.store.isVaultLocked)
+        #expect(f.store.items.isEmpty)
+        #expect(f.store.addText("ignored while locked") == nil)
+
+        // Fresh store instance starts locked and decrypts everything on unlock.
+        let reloaded = ClipboardStore(storageDirectory: f.dir, settings: f.settings)
+        #expect(reloaded.isEncryptionEnabled)
+        #expect(reloaded.isVaultLocked)
+        #expect(reloaded.items.isEmpty)
+
+        #expect(throws: VaultError.wrongPassphrase) {
+            try reloaded.unlockVault(passphrase: "wrong-passphrase")
+        }
+        try reloaded.unlockVault(passphrase: "strong-vault-passphrase")
+        #expect(!reloaded.isVaultLocked)
+        #expect(reloaded.items.count == 2)
+        #expect(reloaded.items.contains(where: { $0.text == secretText }))
+
+        let reloadedImg = reloaded.items.first(where: { $0.kind == .image })!
+        #expect(reloaded.imageData(for: reloadedImg) == pngData)
+
+        let pb = NSPasteboard(name: NSPasteboard.Name("MacClipTests-\(UUID().uuidString)"))
+        let monitor = ClipboardMonitor(pasteboard: pb, store: reloaded, settings: f.settings)
+        let pasteService = PasteService(pasteboard: pb, store: reloaded, monitor: monitor, settings: f.settings)
+        #expect(pasteService.writeItemToPasteboard(reloadedImg, asPlainText: false))
+        #expect(pb.data(forType: .png) == pngData)
+
+        // Disabling requires the passphrase and restores plaintext files cleanly.
+        #expect(throws: VaultError.wrongPassphrase) {
+            try reloaded.disableEncryption(passphrase: "nope-wrong")
+        }
+        try reloaded.disableEncryption(passphrase: "strong-vault-passphrase")
+        #expect(!reloaded.isEncryptionEnabled)
+        #expect(!FileManager.default.fileExists(atPath: f.dir.appendingPathComponent("vault.json").path))
+
+        let plainAfterDisable = ClipboardStore(storageDirectory: f.dir, settings: f.settings)
+        #expect(!plainAfterDisable.isEncryptionEnabled)
+        #expect(plainAfterDisable.items.count == 2)
+        #expect(plainAfterDisable.imageData(for: reloadedImg) == pngData)
+    }
+
+    @Test func memoryOnlyModeKeepsUnpinnedOutOfDiskAndMigratesOnPin() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        f.settings.memoryOnlyUnpinned = true
+
+        let pngData = makeTestPNG()
+        let unpinnedText = f.store.addText("ephemeral secret")!
+        let unpinnedImg = f.store.addImage(pngData: pngData, width: 4, height: 4)!
+        let pinnedText = f.store.addText("persisted snippet")!
+        f.store.togglePin(id: pinnedText.id)
+        f.store.flush()
+
+        // Unpinned image must stay in RAM (never written to images/).
+        let diskImages = try FileManager.default.contentsOfDirectory(atPath: f.store.imagesDirectory.path)
+        #expect(diskImages.isEmpty)
+        #expect(f.store.imageData(for: unpinnedImg) == pngData)
+
+        // Reloading from disk only recovers the pinned item.
+        let reloaded = ClipboardStore(storageDirectory: f.dir, settings: f.settings)
+        #expect(reloaded.items.count == 1)
+        #expect(reloaded.items[0].id == pinnedText.id)
+        #expect(!reloaded.items.contains(where: { $0.id == unpinnedText.id }))
+
+        // Pinning an in-memory image persists it to disk; unpinning removes it from disk while keeping RAM copy.
+        f.store.togglePin(id: unpinnedImg.id)
+        let imgURL = f.store.imageURL(for: unpinnedImg)!
+        #expect(FileManager.default.fileExists(atPath: imgURL.path))
+
+        f.store.togglePin(id: unpinnedImg.id)
+        #expect(!FileManager.default.fileExists(atPath: imgURL.path))
+        #expect(f.store.imageData(for: unpinnedImg) == pngData)
+
+        // Switching memoryOnlyUnpinned OFF -> ON migrates disk unpinned images to RAM and deletes disk files.
+        f.settings.memoryOnlyUnpinned = false
+        f.store.applyMemoryOnlyPolicy()
+        #expect(FileManager.default.fileExists(atPath: imgURL.path))
+
+        f.settings.memoryOnlyUnpinned = true
+        f.store.applyMemoryOnlyPolicy()
+        #expect(!FileManager.default.fileExists(atPath: imgURL.path))
+        #expect(f.store.imageData(for: unpinnedImg) == pngData)
+    }
+
+    @Test func terminalAutoPasteGuardBlocksNewlinesOnly() {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        let singleLine = f.store.addText("git status")!
+        let trailingNewline = f.store.addText("rm -rf /tmp/demo\n")!
+        let multiLine = f.store.addText("echo a\necho b")!
+
+        #expect(!singleLine.containsNewline)
+        #expect(!singleLine.hasTrailingNewline)
+        #expect(trailingNewline.containsNewline)
+        #expect(trailingNewline.hasTrailingNewline)
+        #expect(multiLine.containsNewline)
+        #expect(!multiLine.hasTrailingNewline)
+
+        // Single-line command is allowed to auto-paste into terminals.
+        #expect(!PasteService.shouldGuardTerminalAutoPaste(
+            item: singleLine,
+            targetBundleID: "com.apple.Terminal",
+            protectTerminals: true
+        ))
+        // Multi-line or trailing-newline clips targeting terminals are guarded.
+        #expect(PasteService.shouldGuardTerminalAutoPaste(
+            item: trailingNewline,
+            targetBundleID: "com.apple.Terminal",
+            protectTerminals: true
+        ))
+        #expect(PasteService.shouldGuardTerminalAutoPaste(
+            item: multiLine,
+            targetBundleID: "com.googlecode.iterm2",
+            protectTerminals: true
+        ))
+        #expect(PasteService.shouldGuardTerminalAutoPaste(
+            item: multiLine,
+            targetBundleID: "com.mitchellh.ghostty",
+            protectTerminals: true
+        ))
+        // Disabled toggle or non-terminal targets are not guarded.
+        #expect(!PasteService.shouldGuardTerminalAutoPaste(
+            item: multiLine,
+            targetBundleID: "com.apple.Terminal",
+            protectTerminals: false
+        ))
+        #expect(!PasteService.shouldGuardTerminalAutoPaste(
+            item: multiLine,
+            targetBundleID: "com.apple.Notes",
+            protectTerminals: true
+        ))
+    }
+
+    @Test func resetEncryptedVaultWipesEverythingCleanly() throws {
+        let f = makeFixture()
+        defer { cleanup(f.dir, f.suite) }
+
+        _ = f.store.addText("secret")!
+        _ = f.store.addImage(pngData: makeTestPNG(), width: 4, height: 4)!
+        try f.store.enableEncryption(passphrase: "reset-test-passphrase", iterations: 1_000)
+        f.store.lockVault()
+
+        f.store.resetEncryptedVaultAndWipeAll()
+        #expect(!f.store.isEncryptionEnabled)
+        #expect(!f.store.isVaultLocked)
+        #expect(f.store.items.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: f.dir.appendingPathComponent("vault.json").path))
+        let diskImages = try FileManager.default.contentsOfDirectory(atPath: f.store.imagesDirectory.path)
+        #expect(diskImages.isEmpty)
+    }
 }
