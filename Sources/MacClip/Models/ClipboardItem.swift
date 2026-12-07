@@ -214,6 +214,25 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         text?.count ?? 0
     }
 
+    /// True when a text clip contains any line break (including a trailing newline that would execute in a terminal).
+    public var containsNewline: Bool {
+        guard kind == .text, let text, !text.isEmpty else { return false }
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A || v == 0x0D || v == 0x0B || v == 0x0C || v == 0x85 || v == 0x2028 || v == 0x2029 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True when the raw text ends with a newline scalar (e.g. `\n` or `\r`).
+    public var hasTrailingNewline: Bool {
+        guard kind == .text, let last = text?.unicodeScalars.last else { return false }
+        let v = last.value
+        return v == 0x0A || v == 0x0D || v == 0x85 || v == 0x2028 || v == 0x2029
+    }
+
     /// Counts lines without allocating a temporary array of substrings.
     public var lineCount: Int {
         guard let text, !text.isEmpty else { return 0 }

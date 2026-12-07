@@ -2,8 +2,9 @@ import AppKit
 import SwiftUI
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
+    private var lockMenuItem: NSMenuItem?
     private let settings = AppSettings.shared
     private lazy var store = ClipboardStore(settings: settings)
     private lazy var monitor = ClipboardMonitor(store: store, settings: settings)
@@ -14,6 +15,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settingsViewModel = SettingsViewModel()
     private var expirationTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenuBar()
@@ -34,6 +36,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
         }
         for observer in settingsWindowObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -65,6 +71,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -72,6 +81,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 _ = self?.store.pruneExpired()
+            }
+        }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.settings.autoLockOnSleep, self.store.isEncryptionEnabled, !self.store.isVaultLocked else {
+                    return
+                }
+                self.popupController?.hide(restoreFocus: false)
+                self.store.lockVault()
             }
         }
     }
@@ -97,6 +119,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         let openItem = NSMenuItem(
             title: "Open Clipboard History (\(HotkeyFormatter.displayString(for: settings.hotkey)))",
             action: #selector(togglePopup),
@@ -104,6 +127,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         openItem.target = self
         menu.addItem(openItem)
+
+        let lockItem = NSMenuItem(
+            title: "Lock Encrypted Vault",
+            action: #selector(toggleVaultLock),
+            keyEquivalent: ""
+        )
+        lockItem.target = self
+        lockItem.isHidden = !store.isEncryptionEnabled
+        menu.addItem(lockItem)
+        self.lockMenuItem = lockItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -169,6 +202,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    public func menuWillOpen(_ menu: NSMenu) {
+        if let lockMenuItem {
+            lockMenuItem.isHidden = !store.isEncryptionEnabled
+            lockMenuItem.title = store.isVaultLocked ? "Unlock Encrypted Vault…" : "Lock Encrypted Vault"
+        }
+    }
+
+    @objc private func toggleVaultLock() {
+        guard store.isEncryptionEnabled else { return }
+        if store.isVaultLocked {
+            popupController?.show()
+        } else {
+            popupController?.hide(restoreFocus: false)
+            store.lockVault()
+        }
+    }
+
     @objc private func togglePopup() {
         popupController?.toggle()
     }
@@ -195,7 +245,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false

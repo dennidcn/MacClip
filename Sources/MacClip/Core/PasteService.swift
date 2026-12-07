@@ -1,41 +1,58 @@
 import Foundation
 import AppKit
 import Carbon
+import Combine
 import ApplicationServices
 import ImageIO
 import UniformTypeIdentifiers
+import os
 
 public enum PasteOutcome: Equatable, Sendable {
     case pasted
     case copiedOnly
     case copiedNeedsAccessibility
+    /// Multi-line/newline text targeted at a terminal app was copied only (no synthetic ⌘V) to prevent unintended execution.
+    case copiedTerminalGuard
     /// The item's underlying data (an image file, or every copied file) no longer exists; nothing was written.
     case itemUnavailable
 }
 
 /// Provides `.tiff` on demand only when a receiving app explicitly requests it, avoiding decoding and
 /// transferring tens of megabytes of uncompressed TIFF on every PNG image paste.
-private final class LazyImageTIFFProvider: NSObject, NSPasteboardItemDataProvider {
-    private let pngData: Data
+private final class LazyImageTIFFProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+    let itemID: UUID
+    private let pngDataLock: OSAllocatedUnfairLock<Data?>
     private let onFinished: () -> Void
 
-    init(pngData: Data, onFinished: @escaping () -> Void) {
-        self.pngData = pngData
+    init(itemID: UUID, pngData: Data, onFinished: @escaping () -> Void) {
+        self.itemID = itemID
+        self.pngDataLock = OSAllocatedUnfairLock(initialState: pngData)
         self.onFinished = onFinished
+    }
+
+    /// Drops retained image bytes immediately (e.g. when the item is deleted or history is cleared)
+    /// while keeping the provider object alive until AppKit finishes with it.
+    func revoke() {
+        pngDataLock.withLock { $0 = nil }
     }
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         guard type == .tiff else { return }
+        guard let pngData = pngDataLock.withLock({ $0 }) else { return }
         if let tiffData = Self.convertPNGToTIFF(pngData) {
             item.setData(tiffData, forType: .tiff)
         }
     }
 
     func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        revoke()
         onFinished()
     }
 
     private static func convertPNGToTIFF(_ pngData: Data) -> Data? {
+        guard ClipboardMonitor.acceptableImageSize(pngData, expectedType: .png) != nil else {
+            return nil
+        }
         if let source = CGImageSourceCreateWithData(pngData as CFData, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
             let out = NSMutableData()
@@ -52,6 +69,35 @@ private final class LazyImageTIFFProvider: NSObject, NSPasteboardItemDataProvide
 
 @MainActor
 public final class PasteService {
+    /// Known terminal emulator bundle IDs (lowercased) protected against accidental multi-line auto-paste execution.
+    public static let terminalBundleIDs: Set<String> = [
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "com.panic.prompt3",
+        "org.tabby",
+        "com.raphaelamorim.rio"
+    ]
+
+    public static func shouldGuardTerminalAutoPaste(
+        item: ClipboardItem,
+        targetBundleID: String?,
+        protectTerminals: Bool
+    ) -> Bool {
+        guard protectTerminals,
+              item.kind == .text,
+              item.containsNewline,
+              let bid = targetBundleID, !bid.isEmpty else {
+            return false
+        }
+        return terminalBundleIDs.contains(bid.lowercased())
+    }
+
     private let pasteboard: NSPasteboard
     private let store: ClipboardStore
     private let monitor: ClipboardMonitor
@@ -60,6 +106,8 @@ public final class PasteService {
     /// Retains the active lazy image provider while our image remains on the pasteboard.
     private var activeImageProvider: LazyImageTIFFProvider?
     private var activeImageProviderID: UInt64 = 0
+    private var activeImageChangeCount: Int?
+    private var cancellables = Set<AnyCancellable>()
 
     /// State for cancelling any in-flight auto-paste if the popup reopens or another paste starts.
     private var pasteAttemptID: UInt64 = 0
@@ -84,6 +132,22 @@ public final class PasteService {
         self.store = store
         self.monitor = monitor
         self.settings = settings ?? .shared
+
+        store.$items
+            .dropFirst()
+            .sink { [weak self] newItems in
+                guard let self, let provider = self.activeImageProvider else { return }
+                if !newItems.contains(where: { $0.id == provider.itemID }) {
+                    provider.revoke()
+                    if let expectedCount = self.activeImageChangeCount,
+                       self.pasteboard.changeCount == expectedCount {
+                        self.pasteboard.clearContents()
+                        self.monitor.markInternalWrite()
+                    }
+                    self.activeImageChangeCount = nil
+                }
+            }
+            .store(in: &cancellables)
     }
 
     public static func isAccessibilityTrusted() -> Bool {
@@ -133,6 +197,7 @@ public final class PasteService {
         guard writeItemToPasteboard(item, asPlainText: forcePlainText || settings.plainTextByDefault) else {
             return .itemUnavailable
         }
+        let expectedChangeCount = pasteboard.changeCount
         store.bumpToTop(id: item.id)
 
         onBeforePaste?()
@@ -155,21 +220,40 @@ public final class PasteService {
             return .copiedOnly
         }
 
+        if Self.shouldGuardTerminalAutoPaste(
+            item: item,
+            targetBundleID: validTarget.bundleIdentifier,
+            protectTerminals: settings.protectTerminalAutoPaste
+        ) {
+            return .copiedTerminalGuard
+        }
+
         guard Self.isAccessibilityTrusted() else {
             return .copiedNeedsAccessibility
         }
 
-        schedulePasteWhenFrontmost(pid: validTarget.processIdentifier)
+        schedulePasteWhenFrontmost(pid: validTarget.processIdentifier, expectedChangeCount: expectedChangeCount)
         return .pasted
+    }
+
+    /// Confirms both the target app is frontmost and the pasteboard still holds our exact write
+    /// before injecting synthetic ⌘V.
+    public static func shouldSynthesizePaste(
+        frontmostPID: pid_t?,
+        targetPID: pid_t,
+        currentChangeCount: Int,
+        expectedChangeCount: Int
+    ) -> Bool {
+        frontmostPID == targetPID && currentChangeCount == expectedChangeCount
     }
 
     /// Posts ⌘V only after `pid` is confirmed frontmost, using NSWorkspace activation notifications
     /// rather than continuous polling so latency is minimal and stale attempts are cleanly cancelled.
-    private func schedulePasteWhenFrontmost(pid: pid_t) {
+    private func schedulePasteWhenFrontmost(pid: pid_t, expectedChangeCount: Int) {
         let attemptID = pasteAttemptID
 
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-            scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
+            scheduleSettleAndPaste(pid: pid, attemptID: attemptID, expectedChangeCount: expectedChangeCount)
             return
         }
 
@@ -184,7 +268,7 @@ public final class PasteService {
                 guard let self, self.pasteAttemptID == attemptID else { return }
                 if activatedPID == pid || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     self.clearActivationWaiters()
-                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
+                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID, expectedChangeCount: expectedChangeCount)
                 }
             }
         }
@@ -195,7 +279,7 @@ public final class PasteService {
                 guard let self, self.pasteAttemptID == attemptID else { return }
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     self.clearActivationWaiters()
-                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID)
+                    self.scheduleSettleAndPaste(pid: pid, attemptID: attemptID, expectedChangeCount: expectedChangeCount)
                 }
             }
         }
@@ -224,13 +308,18 @@ public final class PasteService {
         activationFallbackWork = nil
     }
 
-    private func scheduleSettleAndPaste(pid: pid_t, attemptID: UInt64) {
+    private func scheduleSettleAndPaste(pid: pid_t, attemptID: UInt64, expectedChangeCount: Int) {
         settleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.pasteAttemptID == attemptID else { return }
                 self.settleWork = nil
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                guard Self.shouldSynthesizePaste(
+                    frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    targetPID: pid,
+                    currentChangeCount: self.pasteboard.changeCount,
+                    expectedChangeCount: expectedChangeCount
+                ) else { return }
                 Self.synthesizeCommandV()
             }
         }
@@ -250,36 +339,43 @@ public final class PasteService {
                 pbItem.setData(rtfData, forType: .rtf)
             }
             pbItem.setString(text, forType: .string)
+            activeImageProvider?.revoke()
             activeImageProvider = nil
+            activeImageChangeCount = nil
             pasteboard.clearContents()
             pasteboard.writeObjects([pbItem])
 
         case .image:
-            guard let url = store.imageURL(for: item),
-                  let pngData = try? Data(contentsOf: url) else {
+            guard let pngData = store.imageData(for: item),
+                  ClipboardMonitor.acceptableImageSize(pngData, expectedType: .png) != nil else {
                 return false
             }
             let pbItem = NSPasteboardItem()
             pbItem.setData(pngData, forType: .png)
             activeImageProviderID &+= 1
             let providerID = activeImageProviderID
-            let provider = LazyImageTIFFProvider(pngData: pngData) { [weak self] in
+            let provider = LazyImageTIFFProvider(itemID: item.id, pngData: pngData) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeImageProviderID == providerID else { return }
                     self.activeImageProvider = nil
+                    self.activeImageChangeCount = nil
                 }
             }
             pbItem.setDataProvider(provider, forTypes: [.tiff])
+            activeImageProvider?.revoke()
             activeImageProvider = provider
             pasteboard.clearContents()
             pasteboard.writeObjects([pbItem])
+            activeImageChangeCount = pasteboard.changeCount
 
         case .files:
             let urls = (item.filePaths ?? [])
                 .filter { FileManager.default.fileExists(atPath: $0) }
                 .map { URL(fileURLWithPath: $0) as NSURL }
             guard !urls.isEmpty else { return false }
+            activeImageProvider?.revoke()
             activeImageProvider = nil
+            activeImageChangeCount = nil
             pasteboard.clearContents()
             pasteboard.writeObjects(urls)
         }

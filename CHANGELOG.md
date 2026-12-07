@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0
+
+### Security & Privacy
+- **Optional Encrypted Vault (AES-256-GCM)**: Encrypt saved `history.json` and `images/*.png` on disk with a passphrase derived via PBKDF2-HMAC-SHA256 (600,000 iterations, domain-separated AAD), with inline unlock UI, menu-bar Lock/Unlock, and optional auto-lock on system sleep.
+- **Optional Memory-Only Mode**: Keep unpinned text, files, and screenshots strictly in RAM (never written to disk) while still persisting pinned items.
+- **Terminal Auto-Paste Guard**: Multi-line and trailing-newline clips targeting terminal emulators (`Terminal`, `iTerm2`, `Warp`, `Ghostty`, `Alacritty`, `kitty`, `WezTerm`, `Hyper`, `Prompt`, `Tabby`, `Rio`) copy to the clipboard instead of sending `⌘V`, preventing accidental command execution. Text clips ending in a newline show a `· ↵` indicator.
+- **Screen-Sharing Privacy**: Hides the clipboard popup from screen sharing and screenshots by default (`NSWindow.SharingType.none`), configurable in Settings.
+- **App Exclusions & Deeper Concealed Filtering**: Automatically ignores 16 common password managers by bundle ID when concealed-copy protection is enabled, adds a Settings UI to exclude custom apps, and inspects all `pasteboardItems` for concealed markers.
+- **Hardened Storage, Paste & Packaging**:
+  - Verifies `pasteboard.changeCount` right before synthesizing `⌘V` to close clipboard race conditions.
+  - Prevents deduplication from overwriting `rtfData` on pinned items.
+  - Flushes `delete`, `clearUnpinned`, and `clearAllIncludingPinned` immediately, sweeps orphan images and `history.corrupt-*` backups, prevents async TIFF resurrection after clears, and revokes `LazyImageTIFFProvider` on item deletion.
+  - Enforces symlink-safe file reads (`O_NOFOLLOW`), strict PNG/TIFF container validation (`CGImageSourceGetType`), Finder file-path count limits, NUL-separated file-list hashing, and allowlist validation + `plutil -lint` in build scripts.
+
 ## 1.0.0
 
 ### Highlights

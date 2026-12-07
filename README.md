@@ -11,14 +11,14 @@ A lightweight, native macOS (Swift + AppKit + SwiftUI + Carbon) menu-bar clipboa
 
 ## Download & Install (macOS 14+)
 
-1. Download **`Clipboard-History-1.0.0.dmg`** from the latest GitHub Release.
+1. Download **`Clipboard-History-1.1.0.dmg`** from the latest GitHub Release.
 2. Double-click the `.dmg` and drag **Clipboard History.app** into **Applications**.
 3. Open **Clipboard History** from Applications (it lives in your menu bar — no Dock icon).
 4. *(Optional, one-time for instant auto-paste)*: Open **System Settings → Privacy & Security → Accessibility** and enable **Clipboard History** (or click **Enable** in the popup banner). Without Accessibility permission, selecting an item still copies it cleanly to your clipboard.
 
 > **Verify download (optional):**
 > ```bash
-> shasum -a 256 -c Clipboard-History-1.0.0.dmg.sha256
+> shasum -a 256 -c Clipboard-History-1.1.0.dmg.sha256
 > ```
 >
 > **Note for ad-hoc / unnotarized builds:** If macOS blocks opening an unsigned release on first launch, right-click **Clipboard History.app** → **Open** (or allow it in **System Settings → Privacy & Security**).
@@ -67,16 +67,16 @@ open "build/Clipboard History.app"
 
 Build the drag-to-Applications `.dmg` installer and `.sha256` checksum:
 ```bash
-VERSION=1.0.0 ./scripts/build_dmg.sh
+VERSION=1.1.0 ./scripts/build_dmg.sh
 ```
 This outputs:
 - `build/Clipboard History.app`
-- `build/Clipboard-History-1.0.0.dmg`
-- `build/Clipboard-History-1.0.0.dmg.sha256`
+- `build/Clipboard-History-1.1.0.dmg`
+- `build/Clipboard-History-1.1.0.dmg.sha256`
 
 To build a universal (Apple Silicon + Intel) signed & notarized release DMG for public distribution:
 ```bash
-VERSION=1.0.0 \
+VERSION=1.1.0 \
 UNIVERSAL=1 \
 BUNDLE_ID="io.github.yourname.macclip" \
 SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -88,6 +88,8 @@ Running `swift test` requires a full Xcode install; the Command Line Tools alone
 
 ## Privacy & Storage
 - History is stored locally in `~/Library/Application Support/MacClip/` (`history.json` plus an `images/` folder). Nothing is sent over the network.
-- The folder (`0700`) and files (`0600`, written atomically) are readable only by your user account and excluded from Time Machine backups.
-- Files are **not encrypted**. Unpinned items are removed once they expire (and expired items are pruned on wake and when the app quits), while pinned items and items kept under the "Never" retention setting stay on disk until you delete them.
+- The folder (`0700`) and files (`0600`, written atomically without following symlinks) are readable only by your user account and excluded from Time Machine backups.
+- **Optional Encrypted Vault (AES-256-GCM)**: Enable passphrase-protected encryption in Settings to encrypt `history.json` and saved images on disk (PBKDF2-HMAC-SHA256, 600,000 iterations, with optional auto-lock on sleep). Without encryption enabled, saved files are stored in plaintext.
+- **Optional Memory-Only Mode**: Enable *Keep unpinned history in memory only* in Settings so transient unpinned clips and screenshots stay strictly in RAM and never touch disk (only pinned items are saved).
+- **Screen-Sharing & Terminal Safeguards**: The popup is hidden from screen sharing and screenshots by default (`NSWindow.SharingType.none`), major password managers are excluded by bundle ID alongside concealed pasteboard types (plus custom excluded apps in Settings), and multi-line/newline clips targeting terminals copy to the clipboard instead of auto-pasting `⌘V`.
 - The app isn't sandboxed, because auto-paste needs the Accessibility permission to send ⌘V to other apps.

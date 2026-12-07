@@ -16,12 +16,34 @@ public final class ClipboardMonitor {
         "Pasteboard generator type"
     ]
 
+    /// Password managers & credential apps excluded by bundle ID (lowercased) when `ignoreConcealed` is enabled,
+    /// covering apps that may not set `org.nspasteboard.ConcealedType`.
+    public static let defaultIgnoredBundleIDs: Set<String> = [
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword4",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.hicknhacksoftware.macpass",
+        "com.dashlane.dashlane",
+        "com.lastpass.lastpass",
+        "in.sinew.enpass-desktop",
+        "com.outercorner.secrets",
+        "com.keepersecurity.passwordmanager",
+        "com.nordpass.macos.nordpass",
+        "com.strongboxsafe.strongbox",
+        "com.protonpass.mac"
+    ]
+
     /// Size limits keep one huge copy (a log file, a giant screenshot, a decompression bomb) from
     /// freezing the UI or bloating history on disk. Anything larger is simply not recorded.
-    public static let maxTextBytes = 5 * 1024 * 1024
-    public static let maxRTFBytes = 10 * 1024 * 1024
-    public static let maxImageBytes = 30 * 1024 * 1024
-    public static let maxImagePixels = 40_000_000
+    public nonisolated static let maxTextBytes = 5 * 1024 * 1024
+    public nonisolated static let maxRTFBytes = 10 * 1024 * 1024
+    public nonisolated static let maxImageBytes = 30 * 1024 * 1024
+    public nonisolated static let maxImagePixels = 40_000_000
+    public nonisolated static let maxFilePaths = 500
 
     private static let legacyFilenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
     private static let utf16TextType = NSPasteboard.PasteboardType("public.utf16-plain-text")
@@ -84,6 +106,33 @@ public final class ClipboardMonitor {
         types.contains { concealedTypes.contains($0.rawValue) }
     }
 
+    public static func pasteboardContainsConcealedType(
+        _ pasteboard: NSPasteboard,
+        topLevelTypes: [NSPasteboard.PasteboardType]? = nil
+    ) -> Bool {
+        let types = topLevelTypes ?? pasteboard.types ?? []
+        if containsConcealedType(types) {
+            return true
+        }
+        if let items = pasteboard.pasteboardItems {
+            return items.contains { containsConcealedType($0.types) }
+        }
+        return false
+    }
+
+    public static func shouldIgnoreApp(
+        bundleID: String?,
+        ignoreConcealed: Bool,
+        customIgnoredBundleIDs: [String] = []
+    ) -> Bool {
+        guard let raw = bundleID, !raw.isEmpty else { return false }
+        let normalized = raw.lowercased()
+        if ignoreConcealed && defaultIgnoredBundleIDs.contains(normalized) {
+            return true
+        }
+        return customIgnoredBundleIDs.contains { $0.lowercased() == normalized }
+    }
+
     private enum PlainTextReadResult {
         case none
         case oversized
@@ -91,6 +140,8 @@ public final class ClipboardMonitor {
     }
 
     public func captureCurrentPasteboard() {
+        guard !store.isVaultLocked else { return }
+
         // Types and data are read in separate calls. If the pasteboard changes in between,
         // the concealed-type check no longer applies to the data we read, so drop this capture;
         // the next poll will pick up the new contents and re-check them.
@@ -100,7 +151,7 @@ public final class ClipboardMonitor {
         let types = pasteboard.types ?? []
         guard !types.isEmpty else { return }
 
-        if settings.ignoreConcealed && Self.containsConcealedType(types) {
+        if settings.ignoreConcealed && Self.pasteboardContainsConcealedType(pasteboard, topLevelTypes: types) {
             return
         }
 
@@ -109,11 +160,20 @@ public final class ClipboardMonitor {
         let appName = frontApp?.localizedName
         let bundleID = frontApp?.bundleIdentifier
 
+        if Self.shouldIgnoreApp(
+            bundleID: bundleID,
+            ignoreConcealed: settings.ignoreConcealed,
+            customIgnoredBundleIDs: settings.ignoredBundleIDs
+        ) {
+            return
+        }
+
         // 1. Check copied file URLs from Finder first (only when file URL types are actually advertised).
         if types.contains(.fileURL) || types.contains(Self.legacyFilenamesType) {
             if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [
                 .urlReadingFileURLsOnly: true
             ]) as? [URL], !urls.isEmpty {
+                guard urls.count <= Self.maxFilePaths else { return }
                 let paths = urls.map(\.path)
                 guard unchanged() else { return }
                 store.addFiles(paths, sourceAppName: appName, sourceBundleID: bundleID, now: capturedAt)
@@ -173,6 +233,10 @@ public final class ClipboardMonitor {
             } else {
                 candidate = pasteboard.string(forType: .string)
             }
+        } else if types.contains(Self.utf16TextType), let rawUTF16 = pasteboard.data(forType: Self.utf16TextType) {
+            // UTF-16 uses at most 2 bytes per BMP scalar (and 4 for supplementary), so >2x maxTextBytes is guaranteed oversized.
+            guard rawUTF16.count <= Self.maxTextBytes * 2 else { return .oversized }
+            candidate = String(data: rawUTF16, encoding: .utf16) ?? pasteboard.string(forType: .string)
         } else {
             candidate = pasteboard.string(forType: .string)
         }
@@ -192,7 +256,7 @@ public final class ClipboardMonitor {
     ) {
         if types.contains(.png),
            let pngData = pasteboard.data(forType: .png),
-           let (width, height) = Self.acceptableImageSize(pngData) {
+           let (width, height) = Self.acceptableImageSize(pngData, expectedType: .png) {
             guard unchanged() else { return }
             store.addImage(
                 pngData: pngData,
@@ -207,16 +271,23 @@ public final class ClipboardMonitor {
 
         if types.contains(.tiff),
            let tiffData = pasteboard.data(forType: .tiff),
-           Self.acceptableImageSize(tiffData) != nil {
+           Self.acceptableImageSize(tiffData, expectedType: .tiff) != nil {
             guard unchanged() else { return }
             let maxBytes = Self.maxImageBytes
+            let maxPixels = Self.maxImagePixels
+            let clearGen = store.clearGeneration
             // Encode large TIFF bitmaps to PNG off the main thread so copying 5K screenshots never freezes UI.
             imageProcessingQueue.async { [weak self] in
-                guard let (pngData, width, height) = Self.convertTIFFToPNG(tiffData, maxBytes: maxBytes) else {
+                guard let (pngData, width, height) = Self.convertTIFFToPNG(
+                    tiffData,
+                    maxBytes: maxBytes,
+                    maxPixels: maxPixels
+                ) else {
                     return
                 }
                 Task { @MainActor [weak self] in
-                    self?.store.addImage(
+                    guard let self, self.store.clearGeneration == clearGen else { return }
+                    self.store.addImage(
                         pngData: pngData,
                         width: width,
                         height: height,
@@ -229,14 +300,19 @@ public final class ClipboardMonitor {
         }
     }
 
-    private nonisolated static func convertTIFFToPNG(_ tiffData: Data, maxBytes: Int) -> (Data, Int, Int)? {
+    private nonisolated static func convertTIFFToPNG(_ tiffData: Data, maxBytes: Int, maxPixels: Int) -> (Data, Int, Int)? {
         guard let source = CGImageSourceCreateWithData(tiffData as CFData, nil),
+              CGImageSourceGetType(source) == UTType.tiff.identifier as CFString,
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil
         }
         let width = cgImage.width
         let height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
+        guard width > 0, height > 0,
+              case let (pixels, overflow) = width.multipliedReportingOverflow(by: height),
+              !overflow, pixels <= maxPixels else {
+            return nil
+        }
 
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
@@ -249,12 +325,19 @@ public final class ClipboardMonitor {
         return (pngData, width, height)
     }
 
-    /// Reads pixel dimensions from the image header without decoding it, and rejects images that are
-    /// too large in bytes or pixels.
-    static func acceptableImageSize(_ data: Data) -> (Int, Int)? {
+    /// Reads pixel dimensions from the image header without decoding it, verifies the container format
+    /// when `expectedType` is provided, and rejects images that are too large in bytes or pixels.
+    public nonisolated static func acceptableImageSize(_ data: Data, expectedType: UTType? = nil) -> (Int, Int)? {
         guard !data.isEmpty, data.count <= maxImageBytes,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        if let expectedType {
+            guard CGImageSourceGetType(source) == expectedType.identifier as CFString else {
+                return nil
+            }
+        }
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int,
               let height = props[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0,

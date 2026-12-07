@@ -7,9 +7,22 @@ EXECUTABLE_NAME="MacClip"
 # Use a reverse-DNS identifier you control when publishing builds, e.g. io.github.<you>.macclip.
 # Changing it resets the app's saved settings and its Accessibility / Login Item approvals.
 BUNDLE_ID="${BUNDLE_ID:-com.macclip.clipboardhistory}"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 UNIVERSAL="${UNIVERSAL:-0}"
+
+if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+    echo "Error: Invalid BUNDLE_ID '$BUNDLE_ID' (must be reverse-DNS alphanumeric/hyphen segments)." >&2
+    exit 1
+fi
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-[A-Za-z0-9.]+)?$ ]]; then
+    echo "Error: Invalid VERSION '$VERSION' (expected semver like 1.0.0)." >&2
+    exit 1
+fi
+if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+    echo "Error: Invalid BUILD_NUMBER '$BUILD_NUMBER' (expected positive integer)." >&2
+    exit 1
+fi
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
@@ -177,6 +190,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+plutil -lint "$CONTENTS/Info.plist" >/dev/null
 
 # Hardened runtime blocks DYLD_INSERT_LIBRARIES-style code injection, which matters because
 # this app holds the Accessibility permission. Set SIGN_IDENTITY to a "Developer ID Application: ..."

@@ -17,6 +17,7 @@ public struct RowDisplayMetrics: Equatable, Sendable {
     public let hexColor: RowRGBColor?
     public let characterCount: Int
     public let lineCount: Int
+    public let hasTrailingNewline: Bool
     public let abbreviatedFirstPath: String?
 
     init(item: ClipboardItem) {
@@ -31,18 +32,21 @@ public struct RowDisplayMetrics: Equatable, Sendable {
             }
             self.characterCount = item.characterCount
             self.lineCount = item.lineCount
+            self.hasTrailingNewline = item.hasTrailingNewline
             self.abbreviatedFirstPath = nil
         } else if item.kind == .files {
             self.hexColor = nil
             self.isURL = false
             self.characterCount = 0
             self.lineCount = 0
+            self.hasTrailingNewline = false
             self.abbreviatedFirstPath = item.filePaths?.first.map { ($0 as NSString).abbreviatingWithTildeInPath }
         } else {
             self.hexColor = nil
             self.isURL = false
             self.characterCount = 0
             self.lineCount = 0
+            self.hasTrailingNewline = false
             self.abbreviatedFirstPath = nil
         }
     }
@@ -78,6 +82,10 @@ public final class ClipboardPopupViewModel: ObservableObject {
     @Published public private(set) var referenceDate: Date = Date()
     /// Bumped whenever an off-main-thread thumbnail decode finishes so image rows refresh cleanly.
     @Published public private(set) var thumbnailRevision: Int = 0
+    @Published public private(set) var isVaultLocked: Bool = false
+    @Published public var unlockError: String?
+    @Published public var unlockPassphrase: String = ""
+    @Published public var confirmingVaultReset: Bool = false
     public var isPanelVisible = false
 
     /// Whether the latest selection change came from the keyboard. Only keyboard moves scroll the list;
@@ -107,6 +115,7 @@ public final class ClipboardPopupViewModel: ObservableObject {
     public init(store: ClipboardStore) {
         self.store = store
         // Seed initial state synchronously from the store before subscribing.
+        self.isVaultLocked = store.isVaultLocked
         handleItemsUpdated(store.items)
         // Consume the new array delivered by `$items` directly; `@Published` emits during `willSet`,
         // so reading `store.items` inside `.sink` would observe the stale pre-mutation array.
@@ -116,6 +125,29 @@ public final class ClipboardPopupViewModel: ObservableObject {
                 self?.handleItemsUpdated(newItems)
             }
             .store(in: &cancellables)
+        store.$isVaultLocked
+            .dropFirst()
+            .sink { [weak self] locked in
+                self?.isVaultLocked = locked
+                if !locked {
+                    self?.unlockError = nil
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    public func unlockVault(passphrase: String) -> Bool {
+        do {
+            try store.unlockVault(passphrase: passphrase)
+            unlockError = nil
+            return true
+        } catch VaultError.wrongPassphrase {
+            unlockError = "Incorrect passphrase. Please try again."
+            return false
+        } catch {
+            unlockError = "Unable to unlock vault. It may be corrupted."
+            return false
+        }
     }
 
     public var selectedItem: ClipboardItem? {
@@ -165,6 +197,9 @@ public final class ClipboardPopupViewModel: ObservableObject {
         selectedIndex = 0
         hoveredID = nil
         statusBanner = nil
+        unlockError = nil
+        unlockPassphrase = ""
+        confirmingVaultReset = false
         referenceDate = Date()
         accessibilityTrusted = PasteService.isAccessibilityTrusted()
         focusRequest += 1
@@ -257,6 +292,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     private var isPositioningProgrammatically = false
     private var pendingOriginSave: DispatchWorkItem?
     private var pendingOriginValue: CGPoint?
+    private var cancellables = Set<AnyCancellable>()
 
     private let panelSize = NSSize(width: 392, height: 520)
 
@@ -278,6 +314,12 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         self.onOpenSettings = onOpenSettings
         self.viewModel = ClipboardPopupViewModel(store: store)
         super.init()
+
+        self.settings.$hideFromScreenCapture
+            .sink { [weak self] hide in
+                self?.panel?.sharingType = hide ? .none : .readOnly
+            }
+            .store(in: &cancellables)
     }
 
     public var isVisible: Bool {
@@ -310,6 +352,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         ensurePanel()
 
         guard let panel else { return }
+        panel.sharingType = settings.hideFromScreenCapture ? .none : .readOnly
         positionPanel(panel)
         installKeyMonitor()
 
@@ -320,6 +363,8 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     public func hide(restoreFocus: Bool) {
         flushPendingOriginSave()
         viewModel.isPanelVisible = false
+        viewModel.unlockPassphrase = ""
+        viewModel.confirmingVaultReset = false
         removeKeyMonitor()
         panel?.orderOut(nil)
         if restoreFocus, let previousApp, !previousApp.isTerminated,
@@ -354,7 +399,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
             viewModel.statusBanner = item.kind == .image
                 ? "This image is no longer available."
                 : "These files no longer exist."
-        case .pasted, .copiedOnly:
+        case .pasted, .copiedOnly, .copiedTerminalGuard:
             previousApp = nil
         }
     }
@@ -375,6 +420,7 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
         p.isMovable = true
         p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.sharingType = settings.hideFromScreenCapture ? .none : .readOnly
         p.hidesOnDeactivate = false
         p.delegate = self
 
@@ -477,6 +523,16 @@ public final class ClipboardPopupController: NSObject, NSWindowDelegate {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        // When the encrypted vault is locked, let the passphrase SecureField handle typing and Return;
+        // only Escape closes the popup.
+        if store.isVaultLocked {
+            if Int(event.keyCode) == kVK_Escape {
+                hide(restoreFocus: true)
+                return nil
+            }
+            return event
+        }
+
         // While an input method (Japanese, Chinese, etc.) is composing in the search field, Return,
         // Escape and the arrows belong to the IME, not to the list.
         if let editor = panel?.firstResponder as? NSTextView, editor.hasMarkedText() {

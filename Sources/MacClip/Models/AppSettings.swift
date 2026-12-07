@@ -99,7 +99,15 @@ public final class AppSettings: ObservableObject {
         static let savedPopupOriginX = "macclip.savedPopupOriginX"
         static let savedPopupOriginY = "macclip.savedPopupOriginY"
         static let plainTextByDefault = "macclip.plainTextByDefault"
+        static let hideFromScreenCapture = "macclip.hideFromScreenCapture"
+        static let ignoredBundleIDs = "macclip.ignoredBundleIDs"
+        static let memoryOnlyUnpinned = "macclip.memoryOnlyUnpinned"
+        static let autoLockOnSleep = "macclip.autoLockOnSleep"
+        static let protectTerminalAutoPaste = "macclip.protectTerminalAutoPaste"
     }
+
+    public static let minHistoryCount = 10
+    public static let maxHistoryCountLimit = 1000
 
     @Published public var hotkey: HotkeyConfig {
         didSet { saveHotkey() }
@@ -151,6 +159,30 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(plainTextByDefault, forKey: Keys.plainTextByDefault) }
     }
 
+    @Published public var hideFromScreenCapture: Bool {
+        didSet { defaults.set(hideFromScreenCapture, forKey: Keys.hideFromScreenCapture) }
+    }
+
+    /// Additional user-configured bundle IDs to exclude from clipboard capture.
+    @Published public var ignoredBundleIDs: [String] {
+        didSet { defaults.set(ignoredBundleIDs, forKey: Keys.ignoredBundleIDs) }
+    }
+
+    /// When enabled, unpinned items stay strictly in RAM and are never written to disk; only pinned items persist.
+    @Published public var memoryOnlyUnpinned: Bool {
+        didSet { defaults.set(memoryOnlyUnpinned, forKey: Keys.memoryOnlyUnpinned) }
+    }
+
+    /// When encrypted vault is enabled, automatically locks the vault when the Mac goes to sleep.
+    @Published public var autoLockOnSleep: Bool {
+        didSet { defaults.set(autoLockOnSleep, forKey: Keys.autoLockOnSleep) }
+    }
+
+    /// Prevents synthetic ⌘V when pasting multi-line/newline text into terminal apps (copies to clipboard instead).
+    @Published public var protectTerminalAutoPaste: Bool {
+        didSet { defaults.set(protectTerminalAutoPaste, forKey: Keys.protectTerminalAutoPaste) }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -168,7 +200,11 @@ public final class AppSettings: ObservableObject {
         }
 
         let storedMax = defaults.integer(forKey: Keys.maxHistoryCount)
-        self.maxHistoryCount = storedMax > 0 ? storedMax : 200
+        if storedMax > 0 {
+            self.maxHistoryCount = min(max(storedMax, Self.minHistoryCount), Self.maxHistoryCountLimit)
+        } else {
+            self.maxHistoryCount = 200
+        }
 
         if defaults.object(forKey: Keys.retentionDuration) != nil,
            let parsed = RetentionDuration(rawValue: defaults.integer(forKey: Keys.retentionDuration)) {
@@ -194,6 +230,36 @@ public final class AppSettings: ObservableObject {
             self.plainTextByDefault = defaults.bool(forKey: Keys.plainTextByDefault)
         } else {
             self.plainTextByDefault = false
+        }
+
+        if defaults.object(forKey: Keys.hideFromScreenCapture) != nil {
+            self.hideFromScreenCapture = defaults.bool(forKey: Keys.hideFromScreenCapture)
+        } else {
+            self.hideFromScreenCapture = true
+        }
+
+        if let storedIgnored = defaults.stringArray(forKey: Keys.ignoredBundleIDs) {
+            self.ignoredBundleIDs = storedIgnored
+        } else {
+            self.ignoredBundleIDs = []
+        }
+
+        if defaults.object(forKey: Keys.memoryOnlyUnpinned) != nil {
+            self.memoryOnlyUnpinned = defaults.bool(forKey: Keys.memoryOnlyUnpinned)
+        } else {
+            self.memoryOnlyUnpinned = false
+        }
+
+        if defaults.object(forKey: Keys.autoLockOnSleep) != nil {
+            self.autoLockOnSleep = defaults.bool(forKey: Keys.autoLockOnSleep)
+        } else {
+            self.autoLockOnSleep = true
+        }
+
+        if defaults.object(forKey: Keys.protectTerminalAutoPaste) != nil {
+            self.protectTerminalAutoPaste = defaults.bool(forKey: Keys.protectTerminalAutoPaste)
+        } else {
+            self.protectTerminalAutoPaste = true
         }
     }
 
