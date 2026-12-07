@@ -7,8 +7,8 @@ EXECUTABLE_NAME="MacClip"
 # Use a reverse-DNS identifier you control when publishing builds, e.g. io.github.<you>.macclip.
 # Changing it resets the app's saved settings and its Accessibility / Login Item approvals.
 BUNDLE_ID="${BUNDLE_ID:-com.macclip.clipboardhistory}"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 UNIVERSAL="${UNIVERSAL:-0}"
 
 if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
